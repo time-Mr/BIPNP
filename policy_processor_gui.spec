@@ -8,6 +8,8 @@ a = Analysis(
     binaries=[],
     datas=[
         ('templates', 'templates'),
+        ('conf', 'conf'),
+        ('处理结果', '处理结果'),
     ],
     hiddenimports=['openpyxl', 'pandas', 'tkinter'],
     hookspath=[],
@@ -33,6 +35,7 @@ exe = EXE(
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
+    icon='conf/icon.ico',
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
@@ -42,5 +45,4 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
 )

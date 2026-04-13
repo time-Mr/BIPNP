@@ -47,6 +47,16 @@ def build_exe():
             shutil.copytree('templates', 'packaged_release/templates', dirs_exist_ok=True)
             print("Templates copied to packaged_release folder")
         
+        # Copy conf directory to packaged_release folder
+        if os.path.exists('conf'):
+            shutil.copytree('conf', 'packaged_release/conf', dirs_exist_ok=True)
+            print("Conf directory copied to packaged_release folder")
+        
+        # Copy output directory to packaged_release folder
+        if os.path.exists('处理结果'):
+            shutil.copytree('处理结果', 'packaged_release/处理结果', dirs_exist_ok=True)
+            print("Output directory copied to packaged_release folder")
+        
         print("Build completed successfully!")
         print(f"Executable location: packaged_release/PolicyProcessorGUI.exe")
         

@@ -53,3 +53,7 @@ Thumbs.db
 packaged_release/
 dist/
 build/
+
+# Allow versioned release directories
+!packaged_release/BIPNP_V*/
+!source_code/BIPNP_V*/

@@ -7,6 +7,7 @@ import logging
 import yaml
 import openpyxl
 from version import get_version
+from path_utils import get_project_root, get_resource_path, get_templates_path, get_conf_path, get_output_path, get_vpc_mapping_path, get_icon_path
 from openpyxl.styles.proxy import StyleProxy
 from typing import Dict, List, Tuple, Optional
 import ipaddress
@@ -32,7 +33,7 @@ class PolicyProcessor:
     
     def __init__(self, gui_callback=None, config=None):
         # 获取项目根目录
-        self.project_root = os.path.dirname(os.path.abspath(__file__))
+        self.project_root = get_project_root()
         self.gui_callback = gui_callback
         self.config = config or self.load_default_config()
         self.vpc_data = {}
@@ -49,6 +50,74 @@ class PolicyProcessor:
         logger.info(message)
         if self.gui_callback:
             self.gui_callback(message)
+    
+    def _parse_ip_range(self, range_str: str) -> List[str]:
+        """解析IP范围字符串为IP地址列表
+        
+        Args:
+            range_str: IP范围字符串，支持格式：
+                      - 10.252.241.20-29
+                      - 10.252.241.20-10.252.241.29
+        
+        Returns:
+            IP地址列表
+        """
+        try:
+            import ipaddress
+            
+            # 移除空格
+            range_str = range_str.strip()
+            
+            # 分割范围
+            parts = range_str.split('-')
+            if len(parts) != 2:
+                self.log_message(f"⚠️ 无效的IP范围格式: {range_str}")
+                return []
+            
+            start_part = parts[0].strip()
+            end_part = parts[1].strip()
+            
+            # 处理简写格式：10.252.241.20-29
+            if '.' in end_part and '.' in start_part:
+                # 完整格式：10.252.241.20-10.252.241.29
+                start_ip = ipaddress.IPv4Address(start_part)
+                end_ip = ipaddress.IPv4Address(end_part)
+            else:
+                # 简写格式：10.252.241.20-29
+                start_ip = ipaddress.IPv4Address(start_part)
+                start_parts = str(start_ip).split('.')
+                end_parts = end_part.split('.')
+                
+                # 构建完整结束IP
+                if len(end_parts) == 1:
+                    # 只有最后一个数字不同：10.252.241.20-29
+                    end_ip_str = f"{start_parts[0]}.{start_parts[1]}.{start_parts[2]}.{end_parts[0]}"
+                    end_ip = ipaddress.IPv4Address(end_ip_str)
+                else:
+                    self.log_message(f"⚠️ 不支持的IP范围格式: {range_str}")
+                    return []
+            
+            # 生成IP范围
+            if start_ip > end_ip:
+                self.log_message(f"⚠️ IP范围起始地址大于结束地址: {range_str}")
+                return []
+            
+            # 限制范围大小，避免生成过多IP
+            range_size = int(end_ip) - int(start_ip) + 1
+            if range_size > 1000:
+                self.log_message(f"⚠️ IP范围过大({range_size}个IP)，已限制为1000个: {range_str}")
+                range_size = 1000
+            
+            ips = []
+            for i in range(range_size):
+                ips.append(str(start_ip + i))
+            
+            self.log_message(f"✅ 解析IP范围 {range_str} -> {len(ips)}个IP")
+            return ips
+            
+        except Exception as e:
+            self.log_message(f"❌ IP范围解析失败: {range_str}, 错误: {e}")
+            return []
     
     def _is_valid_ip(self, ip_str: str) -> bool:
         """验证IP地址格式是否有效"""
@@ -100,8 +169,11 @@ class PolicyProcessor:
                 if not clean_part:
                     continue
                 
-                # 验证IP地址格式
-                if self._is_valid_ip(clean_part):
+                # 检查是否为IP范围格式（如10.252.241.20-29或10.252.241.20-10.252.241.29）
+                if '-' in clean_part and not '/' in clean_part:
+                    range_ips = self._parse_ip_range(clean_part)
+                    valid_ips.extend(range_ips)
+                elif self._is_valid_ip(clean_part):
                     valid_ips.append(clean_part)
                 else:
                     # 如果不是有效IP，可能是包含其他字符，尝试提取IP
@@ -109,11 +181,14 @@ class PolicyProcessor:
                     if ip_match:
                         valid_ips.append(ip_match.group(1))
             
-            # 4. 去重并保持顺序
-            unique_ips = list(dict.fromkeys(valid_ips))
+            # 4. IP子网合并
+            merged_ips = self._merge_ips_to_networks(valid_ips)
             
-            # 5. 返回标准化的IP字符串
-            return ','.join(unique_ips)
+            # 5. 最终去重并保持顺序
+            final_ips = list(dict.fromkeys(merged_ips))
+            
+            # 6. 返回合并后的IP字符串
+            return ','.join(final_ips)
             
         except Exception as e:
             self.log_message(f"❌ IP地址标准化失败: {e}, 原始值: {ip_str}")
@@ -132,11 +207,30 @@ class PolicyProcessor:
             return []
         
         try:
-            # 将IP地址转换为整数
-            ip_ints = [int(ipaddress.IPv4Address(ip)) for ip in ip_list]
+            # 分离单个IP和CIDR网络
+            single_ips = []
+            cidr_networks = []
+            
+            for ip in ip_list:
+                if '/' in ip:
+                    # 已经是CIDR格式，直接添加到结果
+                    cidr_networks.append(ip)
+                else:
+                    # 单个IP地址，准备合并
+                    single_ips.append(ip)
+            
+            # 对单个IP进行去重，避免重复
+            single_ips = list(dict.fromkeys(single_ips))
+            
+            # 如果没有单个IP需要合并，直接返回
+            if not single_ips:
+                return cidr_networks
+            
+            # 将单个IP地址转换为整数
+            ip_ints = [int(ipaddress.IPv4Address(ip)) for ip in single_ips]
             
             # 合并连续的IP地址为子网
-            networks = []
+            merged_networks = []
             i = 0
             
             while i < len(ip_ints):
@@ -154,14 +248,21 @@ class PolicyProcessor:
                 best_network = self._find_best_network(start_ip, max_end)
                 
                 if best_network:
-                    networks.append(best_network)
+                    # 处理可能的多个子网（逗号分隔）
+                    if ',' in best_network:
+                        subnets = best_network.split(',')
+                        merged_networks.extend(subnets)
+                    else:
+                        merged_networks.append(best_network)
                     i = j  # 跳过已处理的IP
                 else:
-                    # 如果无法合并，添加单个IP
-                    networks.append(str(ipaddress.IPv4Address(start_ip)))
-                    i += 1
+                    # 如果无法合并，添加范围内的所有单个IP
+                    for k in range(i, j):
+                        merged_networks.append(str(ipaddress.IPv4Address(ip_ints[k])))
+                    i = j  # 跳过已处理的IP
             
-            return networks
+            # 合并CIDR网络和合并后的网络
+            return cidr_networks + merged_networks
             
         except Exception as e:
             self.log_message(f"❌ 子网合并失败: {e}")
@@ -188,8 +289,11 @@ class PolicyProcessor:
             if range_size == 1:
                 return str(start_ip)
             
-            # 尝试不同的子网掩码
-            for prefix_len in range(32, 0, -1):
+            # 只尝试能够完美匹配的子网，避免过度覆盖
+            best_network = None
+            
+            # 优先尝试完美匹配的子网（网络大小接近范围大小）
+            for prefix_len in [32, 31, 30, 29, 28, 27, 26, 25, 24]:
                 try:
                     # 创建候选网络
                     network = ipaddress.IPv4Network(f"{start_ip}/{prefix_len}", strict=False)
@@ -198,19 +302,16 @@ class PolicyProcessor:
                     if (network.network_address <= start_ip <= network.broadcast_address and
                         network.network_address <= end_ip <= network.broadcast_address):
                         
-                        # 检查网络大小是否合理（不超过范围大小的2倍）
+                        # 检查网络大小是否合理（网络大小不超过范围大小的3倍）
                         network_size = network.num_addresses
-                        if network_size <= range_size * 2:
-                            return str(network)
+                        if network_size <= range_size * 3:
+                            best_network = str(network)
+                            break  # 找到合适的小网络就停止
                             
                 except (ipaddress.NetmaskValueError, ipaddress.AddressValueError):
                     continue
             
-            # 如果找不到合适的子网，返回IP范围
-            if range_size <= 8:  # 如果范围很小，返回IP列表
-                return None
-            else:
-                return f"{start_ip}-{end_ip}"
+            return best_network
                 
         except Exception:
             return None
@@ -2307,14 +2408,14 @@ class PolicyProcessorGUI:
     
     def __init__(self):
         # 获取项目根目录
-        self.project_root = os.path.dirname(os.path.abspath(__file__))
+        self.project_root = get_project_root()
         
         self.root = tk.Tk()
         self.root.title(f"网络策略单批量处理工具 v{get_version()}")
         self.root.geometry("800x600")
         
         # 配置相关
-        self.config_path = os.path.join(self.project_root, "config.yaml")
+        self.config_path = get_resource_path("config.yaml")
         self.config = {}
         
         # 处理器
@@ -2423,17 +2524,14 @@ class PolicyProcessorGUI:
         self.config = self.processor.load_default_config()
         
         # 设置默认VPC映射文件路径
-        default_vpc_file = os.path.join(self.project_root, "templates", "网段与名称映射表.xlsx")
+        default_vpc_file = get_vpc_mapping_path()
         if os.path.exists(default_vpc_file):
             self.vpc_mapping_var.set(default_vpc_file)
         else:
-            # 尝试其他可能的文件名
-            possible_files = ["vpc_mapping.xlsx", "VPC映射表.xlsx", "网段映射表.xlsx"]
-            for file_name in possible_files:
-                file_path = os.path.join(self.project_root, file_name)
-                if os.path.exists(file_path):
-                    self.vpc_mapping_var.set(file_path)
-                    break
+            # 尝试使用templates目录中的文件
+            templates_vpc_file = os.path.join(get_templates_path(), "网段与名称映射表.xlsx")
+            if os.path.exists(templates_vpc_file):
+                self.vpc_mapping_var.set(templates_vpc_file)
     
     def browse_vpc_mapping(self):
         """浏览VPC映射文件"""
@@ -2498,7 +2596,7 @@ class PolicyProcessorGUI:
             self.log_message(f"✅ 设置VPC映射文件: {vpc_mapping_path}")
         else:
             # 如果没有设置VPC映射文件，尝试使用默认的网段与名称映射表
-            default_vpc_file = os.path.join(self.project_root, "templates", "网段与名称映射表.xlsx")
+            default_vpc_file = get_vpc_mapping_path()
             if os.path.exists(default_vpc_file):
                 self.config['vpc_mapping'] = {
                     'file': default_vpc_file
@@ -2608,7 +2706,7 @@ class PolicyProcessorGUI:
             self.log_message(f"🔄 开始写入模板，来源: {source_file_path}")
             
             # 创建输出目录
-            output_dir = os.path.join(self.project_root, "处理结果")
+            output_dir = get_output_path()
             os.makedirs(output_dir, exist_ok=True)
             
             # 获取模板配置
