@@ -36,29 +36,34 @@ def build_exe():
             'policy_processor_gui.spec'
         ])
         
-        # Copy the executable to packaged_release folder
+        # Get version number for packaging
+        from version import get_version
+        version = get_version()
+        package_dir = f'packaged_release/BIPNP_V{version}'
+        
+        # Copy the executable to versioned packaged_release folder
         if os.path.exists('dist/PolicyProcessorGUI.exe'):
-            os.makedirs('packaged_release', exist_ok=True)
-            shutil.copy('dist/PolicyProcessorGUI.exe', 'packaged_release/PolicyProcessorGUI.exe')
-            print("Executable copied to packaged_release folder")
+            os.makedirs(package_dir, exist_ok=True)
+            shutil.copy('dist/PolicyProcessorGUI.exe', f'{package_dir}/PolicyProcessorGUI.exe')
+            print(f"Executable copied to {package_dir} folder")
         
         # Copy templates to packaged_release folder
         if os.path.exists('templates'):
-            shutil.copytree('templates', 'packaged_release/templates', dirs_exist_ok=True)
-            print("Templates copied to packaged_release folder")
+            shutil.copytree('templates', f'{package_dir}/templates', dirs_exist_ok=True)
+            print(f"Templates copied to {package_dir} folder")
         
         # Copy conf directory to packaged_release folder
         if os.path.exists('conf'):
-            shutil.copytree('conf', 'packaged_release/conf', dirs_exist_ok=True)
-            print("Conf directory copied to packaged_release folder")
+            shutil.copytree('conf', f'{package_dir}/conf', dirs_exist_ok=True)
+            print(f"Conf directory copied to {package_dir} folder")
         
         # Copy output directory to packaged_release folder
         if os.path.exists('处理结果'):
-            shutil.copytree('处理结果', 'packaged_release/处理结果', dirs_exist_ok=True)
-            print("Output directory copied to packaged_release folder")
+            shutil.copytree('处理结果', f'{package_dir}/处理结果', dirs_exist_ok=True)
+            print(f"Output directory copied to {package_dir} folder")
         
         print("Build completed successfully!")
-        print(f"Executable location: packaged_release/PolicyProcessorGUI.exe")
+        print(f"Executable location: {package_dir}/PolicyProcessorGUI.exe")
         
     except Exception as e:
         print(f"Build failed: {e}")

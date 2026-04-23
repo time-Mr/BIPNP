@@ -6,6 +6,8 @@ import sys
 import logging
 import yaml
 import openpyxl
+from version import get_version
+from path_utils import get_project_root, get_resource_path, get_templates_path, get_conf_path, get_output_path, get_vpc_mapping_path, get_icon_path
 from openpyxl.styles.proxy import StyleProxy
 from typing import Dict, List, Tuple, Optional
 import ipaddress
@@ -31,7 +33,7 @@ class PolicyProcessor:
     
     def __init__(self, gui_callback=None, config=None):
         # 获取项目根目录
-        self.project_root = os.path.dirname(os.path.abspath(__file__))
+        self.project_root = get_project_root()
         self.gui_callback = gui_callback
         self.config = config or self.load_default_config()
         self.vpc_data = {}
@@ -48,6 +50,74 @@ class PolicyProcessor:
         logger.info(message)
         if self.gui_callback:
             self.gui_callback(message)
+    
+    def _parse_ip_range(self, range_str: str) -> List[str]:
+        """解析IP范围字符串为IP地址列表
+        
+        Args:
+            range_str: IP范围字符串，支持格式：
+                      - 10.252.241.20-29
+                      - 10.252.241.20-10.252.241.29
+        
+        Returns:
+            IP地址列表
+        """
+        try:
+            import ipaddress
+            
+            # 移除空格
+            range_str = range_str.strip()
+            
+            # 分割范围
+            parts = range_str.split('-')
+            if len(parts) != 2:
+                self.log_message(f"⚠️ 无效的IP范围格式: {range_str}")
+                return []
+            
+            start_part = parts[0].strip()
+            end_part = parts[1].strip()
+            
+            # 处理简写格式：10.252.241.20-29
+            if '.' in end_part and '.' in start_part:
+                # 完整格式：10.252.241.20-10.252.241.29
+                start_ip = ipaddress.IPv4Address(start_part)
+                end_ip = ipaddress.IPv4Address(end_part)
+            else:
+                # 简写格式：10.252.241.20-29
+                start_ip = ipaddress.IPv4Address(start_part)
+                start_parts = str(start_ip).split('.')
+                end_parts = end_part.split('.')
+                
+                # 构建完整结束IP
+                if len(end_parts) == 1:
+                    # 只有最后一个数字不同：10.252.241.20-29
+                    end_ip_str = f"{start_parts[0]}.{start_parts[1]}.{start_parts[2]}.{end_parts[0]}"
+                    end_ip = ipaddress.IPv4Address(end_ip_str)
+                else:
+                    self.log_message(f"⚠️ 不支持的IP范围格式: {range_str}")
+                    return []
+            
+            # 生成IP范围
+            if start_ip > end_ip:
+                self.log_message(f"⚠️ IP范围起始地址大于结束地址: {range_str}")
+                return []
+            
+            # 限制范围大小，避免生成过多IP
+            range_size = int(end_ip) - int(start_ip) + 1
+            if range_size > 1000:
+                self.log_message(f"⚠️ IP范围过大({range_size}个IP)，已限制为1000个: {range_str}")
+                range_size = 1000
+            
+            ips = []
+            for i in range(range_size):
+                ips.append(str(start_ip + i))
+            
+            self.log_message(f"✅ 解析IP范围 {range_str} -> {len(ips)}个IP")
+            return ips
+            
+        except Exception as e:
+            self.log_message(f"❌ IP范围解析失败: {range_str}, 错误: {e}")
+            return []
     
     def _is_valid_ip(self, ip_str: str) -> bool:
         """验证IP地址格式是否有效"""
@@ -99,8 +169,11 @@ class PolicyProcessor:
                 if not clean_part:
                     continue
                 
-                # 验证IP地址格式
-                if self._is_valid_ip(clean_part):
+                # 检查是否为IP范围格式（如10.252.241.20-29或10.252.241.20-10.252.241.29）
+                if '-' in clean_part and not '/' in clean_part:
+                    range_ips = self._parse_ip_range(clean_part)
+                    valid_ips.extend(range_ips)
+                elif self._is_valid_ip(clean_part):
                     valid_ips.append(clean_part)
                 else:
                     # 如果不是有效IP，可能是包含其他字符，尝试提取IP
@@ -108,11 +181,14 @@ class PolicyProcessor:
                     if ip_match:
                         valid_ips.append(ip_match.group(1))
             
-            # 4. 去重并保持顺序
-            unique_ips = list(dict.fromkeys(valid_ips))
+            # 4. IP子网合并
+            merged_ips = self._merge_ips_to_networks(valid_ips)
             
-            # 5. 返回标准化的IP字符串
-            return ','.join(unique_ips)
+            # 5. 最终去重并保持顺序
+            final_ips = list(dict.fromkeys(merged_ips))
+            
+            # 6. 返回合并后的IP字符串
+            return ','.join(final_ips)
             
         except Exception as e:
             self.log_message(f"❌ IP地址标准化失败: {e}, 原始值: {ip_str}")
@@ -131,11 +207,30 @@ class PolicyProcessor:
             return []
         
         try:
-            # 将IP地址转换为整数
-            ip_ints = [int(ipaddress.IPv4Address(ip)) for ip in ip_list]
+            # 分离单个IP和CIDR网络
+            single_ips = []
+            cidr_networks = []
+            
+            for ip in ip_list:
+                if '/' in ip:
+                    # 已经是CIDR格式，直接添加到结果
+                    cidr_networks.append(ip)
+                else:
+                    # 单个IP地址，准备合并
+                    single_ips.append(ip)
+            
+            # 对单个IP进行去重，避免重复
+            single_ips = list(dict.fromkeys(single_ips))
+            
+            # 如果没有单个IP需要合并，直接返回
+            if not single_ips:
+                return cidr_networks
+            
+            # 将单个IP地址转换为整数
+            ip_ints = [int(ipaddress.IPv4Address(ip)) for ip in single_ips]
             
             # 合并连续的IP地址为子网
-            networks = []
+            merged_networks = []
             i = 0
             
             while i < len(ip_ints):
@@ -153,14 +248,21 @@ class PolicyProcessor:
                 best_network = self._find_best_network(start_ip, max_end)
                 
                 if best_network:
-                    networks.append(best_network)
+                    # 处理可能的多个子网（逗号分隔）
+                    if ',' in best_network:
+                        subnets = best_network.split(',')
+                        merged_networks.extend(subnets)
+                    else:
+                        merged_networks.append(best_network)
                     i = j  # 跳过已处理的IP
                 else:
-                    # 如果无法合并，添加单个IP
-                    networks.append(str(ipaddress.IPv4Address(start_ip)))
-                    i += 1
+                    # 如果无法合并，添加范围内的所有单个IP
+                    for k in range(i, j):
+                        merged_networks.append(str(ipaddress.IPv4Address(ip_ints[k])))
+                    i = j  # 跳过已处理的IP
             
-            return networks
+            # 合并CIDR网络和合并后的网络
+            return cidr_networks + merged_networks
             
         except Exception as e:
             self.log_message(f"❌ 子网合并失败: {e}")
@@ -187,8 +289,11 @@ class PolicyProcessor:
             if range_size == 1:
                 return str(start_ip)
             
-            # 尝试不同的子网掩码
-            for prefix_len in range(32, 0, -1):
+            # 只尝试能够完美匹配的子网，避免过度覆盖
+            best_network = None
+            
+            # 优先尝试完美匹配的子网（网络大小接近范围大小）
+            for prefix_len in [32, 31, 30, 29, 28, 27, 26, 25, 24]:
                 try:
                     # 创建候选网络
                     network = ipaddress.IPv4Network(f"{start_ip}/{prefix_len}", strict=False)
@@ -197,19 +302,16 @@ class PolicyProcessor:
                     if (network.network_address <= start_ip <= network.broadcast_address and
                         network.network_address <= end_ip <= network.broadcast_address):
                         
-                        # 检查网络大小是否合理（不超过范围大小的2倍）
+                        # 检查网络大小是否合理（网络大小不超过范围大小的3倍）
                         network_size = network.num_addresses
-                        if network_size <= range_size * 2:
-                            return str(network)
+                        if network_size <= range_size * 3:
+                            best_network = str(network)
+                            break  # 找到合适的小网络就停止
                             
                 except (ipaddress.NetmaskValueError, ipaddress.AddressValueError):
                     continue
             
-            # 如果找不到合适的子网，返回IP范围
-            if range_size <= 8:  # 如果范围很小，返回IP列表
-                return None
-            else:
-                return f"{start_ip}-{end_ip}"
+            return best_network
                 
         except Exception:
             return None
@@ -345,11 +447,100 @@ class PolicyProcessor:
             column_indices[field_name] = col_index
         
         return header_row, column_indices, {}   
+    
+    def _ensure_vpc_data_loaded_for_file_processing(self):
+        """确保文件处理时VPC数据已加载"""
+        try:
+            self.log_message("🔍 开始检查VPC数据加载状态...")
+            
+            # 检查并加载VPC映射数据
+            vpc_mapping_file = self.config.get('vpc_mapping', {}).get('file')
+            self.log_message(f"🔍 VPC映射文件路径: {vpc_mapping_file}")
+            
+            if vpc_mapping_file and os.path.exists(vpc_mapping_file):
+                self.log_message(f"✅ VPC映射文件存在: {vpc_mapping_file}")
+                
+                # 检查处理器状态
+                self.log_message(f"🔍 处理器状态检查: hasattr(self, 'processor') = {hasattr(self, 'processor')}")
+                
+                # 如果处理器不存在，创建一个临时处理器
+                if not hasattr(self, 'processor') or not self.processor:
+                    self.log_message("🔄 创建临时处理器用于VPC匹配...")
+                    # 直接使用当前文件中定义的PolicyProcessor类
+                    self.processor = PolicyProcessor(gui_callback=self.log_message)
+                    self.processor.config = self.config
+                
+                self.log_message(f"🔍 主处理器存在: {self.processor is not None}")
+                self.log_message(f"🔍 智能处理器存在: {hasattr(self.processor, 'smart_processor') and self.processor.smart_processor is not None}")
+                
+                # 确保智能处理器VPC数据已加载
+                if hasattr(self.processor, 'smart_processor') and self.processor.smart_processor:
+                    smart_processor = self.processor.smart_processor
+                    self.log_message(f"🔍 智能处理器VPC数据状态: hasattr(smart_processor, 'vpc_data') = {hasattr(smart_processor, 'vpc_data')}")
+                    if hasattr(smart_processor, 'vpc_data'):
+                        vpc_data_size = len(smart_processor.vpc_data) if smart_processor.vpc_data else 0
+                        self.log_message(f"🔍 智能处理器VPC数据大小: {vpc_data_size}")
+                    
+                    if not hasattr(smart_processor, 'vpc_data') or not smart_processor.vpc_data:
+                        self.log_message("🔄 加载智能处理器VPC映射...")
+                        smart_processor.load_vpc_mapping(vpc_mapping_file)
+                        self.log_message(f"✅ 文件处理阶段加载智能处理器VPC映射: {vpc_mapping_file}")
+                
+                # 确保主处理器VPC数据已加载
+                self.log_message(f"🔍 主处理器VPC数据状态: hasattr(self.processor, 'vpc_data') = {hasattr(self.processor, 'vpc_data')}")
+                if hasattr(self.processor, 'vpc_data'):
+                    vpc_data_size = len(self.processor.vpc_data) if self.processor.vpc_data else 0
+                    self.log_message(f"🔍 主处理器VPC数据大小: {vpc_data_size}")
+                
+                if not hasattr(self.processor, 'vpc_data') or not self.processor.vpc_data:
+                    self.log_message("🔄 加载主处理器VPC映射...")
+                    self.log_message(f"🔍 调用load_vpc_mapping方法: {vpc_mapping_file}")
+                    
+                    # 检查文件是否存在和可读
+                    if os.path.exists(vpc_mapping_file):
+                        self.log_message(f"✅ VPC映射文件存在: {vpc_mapping_file}")
+                        file_size = os.path.getsize(vpc_mapping_file)
+                        self.log_message(f"🔍 文件大小: {file_size} 字节")
+                    else:
+                        self.log_message(f"❌ VPC映射文件不存在: {vpc_mapping_file}")
+                    
+                    # 调用加载方法
+                    self.processor.vpc_data = self.processor.load_vpc_mapping(vpc_mapping_file)
+                    self.processor._vpc_mapping_loaded = True
+                    self.log_message(f"✅ 文件处理阶段加载主处理器VPC映射: {vpc_mapping_file}")
+                    
+                    # 显示加载后的数据统计
+                    if self.processor.vpc_data:
+                        total_subnets = sum(len(subnet_map) for subnet_map in self.processor.vpc_data.values())
+                        self.log_message(f"📊 主处理器VPC数据统计: 工作表数={len(self.processor.vpc_data)}, 总子网数={total_subnets}")
+                        
+                        # 详细显示每个工作表的数据
+                        for sheet_name, subnet_map in self.processor.vpc_data.items():
+                            self.log_message(f"  工作表 '{sheet_name}': {len(subnet_map)} 条子网")
+                            if subnet_map:
+                                # 显示前3个子网作为示例
+                                for i, (subnet, vpc) in enumerate(list(subnet_map.items())[:3]):
+                                    self.log_message(f"    子网{i+1}: {subnet} -> {vpc}")
+                            else:
+                                self.log_message(f"    ⚠️ 工作表 '{sheet_name}' 没有子网数据")
+                    else:
+                        self.log_message("❌ VPC数据加载失败，数据为空")
+            else:
+                self.log_message("⚠️ VPC映射文件未找到或未配置")
+                
+        except Exception as e:
+            self.log_message(f"❌ 文件处理阶段加载VPC数据时出错: {e}")
+            import traceback
+            traceback.print_exc()
+    
     def process_file(self, file_path: str) -> Dict[str, List[Dict]]:
         """处理单个Excel文件"""
         self.log_message(f"开始处理文件: {os.path.basename(file_path)}")
         
         try:
+            # 确保VPC映射数据已加载
+            self._ensure_vpc_data_loaded_for_file_processing()
+            
             # 先用data_only=False加载以获取格式信息
             wb = openpyxl.load_workbook(file_path, data_only=False)
             sheet = wb.worksheets[0]
@@ -466,7 +657,7 @@ class PolicyProcessor:
                         if cell_value is not None:
                             # Clean special characters from cell value
                             cleaned_value = str(cell_value).replace('\n', ',').replace('\r', '').replace('\t', ' ').strip()
-                            record[field_name] = cleaned_value
+                            base_record[field_name] = cleaned_value
                             self.log_message(f"DEBUG: Cleaned {field_name}: {repr(cell_value)} -> {repr(cleaned_value)}")
                             self.log_message(f"✅ {field_name} 设置为: {base_record[field_name]}")
                         else:
@@ -474,14 +665,14 @@ class PolicyProcessor:
                     
                     # 手动读取承载网数据（如果字段映射中没有）
                     if 'src_nat' not in base_record:
-                        src_nat_col = 5  # 源承载网地址列
+                        src_nat_col = 3  # 源承载网地址列（第3列）
                         src_nat_value = sheet.cell(row=row, column=src_nat_col).value
                         if src_nat_value:
                             base_record['src_nat'] = str(src_nat_value).strip()
                             self.log_message(f"✅ 手动读取 src_nat: {base_record['src_nat']}")
                     
                     if 'dst_nat' not in base_record:
-                        dst_nat_col = 9  # 目的承载网地址列
+                        dst_nat_col = 6  # 目的承载网地址列（第6列）
                         dst_nat_value = sheet.cell(row=row, column=dst_nat_col).value
                         if dst_nat_value:
                             base_record['dst_nat'] = str(dst_nat_value).strip()
@@ -500,100 +691,55 @@ class PolicyProcessor:
                         # 首先处理端口合并（从xx到xx格式）
                         self.merge_port_ranges(sheet, row, base_record, col_indices)
                         
-                        # 为每个标黄端生成记录，按VPC分组处理
+                        # 为双向标黄生成两条记录，每端一条记录
                         for ip_field in ['src_addr', 'dst_addr']:
                             ip_str = base_record.get(ip_field, '')
                             
-                            # 按VPC分组IP地址
-                            vpc_groups = self.group_ips_by_vpc(ip_str, ip_field)
-                            
                             self.log_message(f"🔍 {ip_field}标黄IP: {ip_str}")
                             
-                            if not vpc_groups:
-                                # 没有IP或无法分组，使用原来的逻辑
-                                record = base_record.copy()
-                                business_system, vpc_name = self.match_ip_to_vpc(ip_str)
-                                
-                                self.log_message(f"   -> 业务系统: {business_system}, VPC: {vpc_name}")
-                                
-                                record['business_system'] = business_system
-                                record['vpc_name'] = vpc_name
-                                record['highlighted_side'] = ip_field
-                                record[ip_field] = ip_str  # 保持原始IP字符串
-                                
-                                # 获取防火墙名称
-                                firewall_name = self.get_firewall_name_for_record(record, ip_field)
-                                record['firewall_name'] = firewall_name
-                                
-                                # 不在这里设置规则名称，在最后统一设置
-                                record['name'] = ''
-                                
-                                # 处理承载网映射
-                                record = self.process_carrier_network_mapping(record)
-                                
-                                # 设置默认值（协议、端口、动作、IP版本等）
-                                record = self.set_default_values(record)
-                                
-                                # 处理ICMP拆分
-                                split_records = self.split_icmp_ports(record)
-                                if len(split_records) > 1:
-                                    for i, split_record in enumerate(split_records):
-                                        split_record = self.set_default_values(split_record)
-                                        split_record['business_system'] = business_system
-                                        split_record['vpc_name'] = vpc_name
-                                        split_record['firewall_name'] = firewall_name
-                                        split_record['highlighted_side'] = ip_field
-                                        records.append(split_record)
-                                else:
-                                    records.append(record)
+                            # 为每个标黄端生成一条记录
+                            record = base_record.copy()
+                            
+                            # 匹配IP到VPC
+                            business_system, vpc_name = self.match_ip_to_vpc(ip_str)
+                            
+                            self.log_message(f"   -> 业务系统: {business_system}, VPC: {vpc_name}")
+                            self.log_message(f"   -> IP地址: {ip_str}")
+                            
+                            record['business_system'] = business_system
+                            record['vpc_name'] = vpc_name
+                            record['highlighted_side'] = ip_field
+                            record[ip_field] = ip_str  # 保持原始IP字符串
+                            
+                            # 获取防火墙名称
+                            firewall_name = self.get_firewall_name_for_record(record, ip_field)
+                            record['firewall_name'] = firewall_name
+                            
+                            # 不在这里设置规则名称，在最后统一设置
+                            record['name'] = ''
+                            
+                            # 处理承载网映射
+                            record = self.process_carrier_network_mapping(record)
+                            
+                            # 设置默认值（协议、端口、动作、IP版本等）
+                            record = self.set_default_values(record)
+                            
+                            # 处理ICMP拆分
+                            split_records = self.split_icmp_ports(record)
+                            if len(split_records) > 1:
+                                for i, split_record in enumerate(split_records):
+                                    split_record = self.set_default_values(split_record)
+                                    split_record['business_system'] = business_system
+                                    split_record['vpc_name'] = vpc_name
+                                    split_record['firewall_name'] = firewall_name
+                                    split_record['highlighted_side'] = ip_field
+                                    records.append(split_record)
                             else:
-                                # 按VPC分组处理
-                                for vpc_key, vpc_data in vpc_groups.items():
-                                    record = base_record.copy()
-                                    
-                                    business_system = vpc_data['business_system']
-                                    vpc_name = vpc_data['vpc_name']
-                                    grouped_ips = vpc_data['ips']
-                                    
-                                    self.log_message(f"   -> VPC分组: {vpc_name} (业务系统: {business_system})")
-                                    self.log_message(f"   -> IP地址: {grouped_ips}")
-                                    
-                                    record['business_system'] = business_system
-                                    record['vpc_name'] = vpc_name
-                                    record['highlighted_side'] = ip_field
-                                    record[ip_field] = grouped_ips  # 使用分组后的IP字符串
-                                    
-                                    # 获取防火墙名称
-                                    firewall_name = self.get_firewall_name_for_record(record, ip_field)
-                                    record['firewall_name'] = firewall_name
-                                    
-                                    # 不在这里设置规则名称，在最后统一设置
-                                    record['name'] = ''
-                                    
-                                    # 处理承载网映射
-                                    record = self.process_carrier_network_mapping(record)
-                                    
-                                    # 设置默认值（协议、端口、动作、IP版本等）
-                                    record = self.set_default_values(record)
-                                    
-                                    # 处理ICMP拆分
-                                    split_records = self.split_icmp_ports(record)
-                                    if len(split_records) > 1:
-                                        for i, split_record in enumerate(split_records):
-                                            split_record = self.set_default_values(split_record)
-                                            split_record['business_system'] = business_system
-                                            split_record['vpc_name'] = vpc_name
-                                            split_record['firewall_name'] = firewall_name
-                                            split_record['highlighted_side'] = ip_field
-                                            records.append(split_record)
-                                    else:
-                                        records.append(record)
-                                self.log_message(f"  🟨 {ip_field}标黄: {base_record.get(ip_field, '')} -> VPC: {vpc_name}")
+                                records.append(record)
+                            
+                            self.log_message(f"  🟨 {ip_field}标黄: {ip_str} -> VPC: {vpc_name}")
                         
                         self.log_message(f"🔄 双向标黄处理完成，生成 {len(records)} 条记录")
-                        
-                        # 统一生成规则名称
-                        self.generate_rule_names_for_records(records)
                     else:
                         # 其他多IP标黄情况，按原逻辑处理
                         # 首先解析基础数据
@@ -716,8 +862,8 @@ class PolicyProcessor:
                 self.log_message(f"🔄 添加了 {len(self.additional_records)} 条额外记录（ICMP拆分）")
                 self.additional_records.clear()  # 清空额外记录
             
-            # 统一生成规则名称（如果有记录还没有规则名称）
-            if records and not records[0].get('name', '').strip():
+            # 统一生成规则名称（总是生成策略名称）
+            if records:
                 self.generate_rule_names_for_records(records)
             
             # 按业务系统分组
@@ -1296,8 +1442,9 @@ class PolicyProcessor:
                         # Keep destination address (local end) as business address - no change needed
                         # Replace source address (remote end) with carrier network address
                         if src_nat:
+                            original_src = record['src_addr']
                             record['src_addr'] = src_nat
-                            self.log_message(f"Carrier network mode: Replace source address with carrier network {src_nat}")
+                            self.log_message(f"Carrier network mode: Replace source address {original_src} with carrier network {src_nat}")
                         else:
                             self.log_message(f"Carrier network mode: No source carrier network address available, keep business address")
                     else:
@@ -1824,35 +1971,34 @@ class PolicyProcessor:
                     groups[group_key] = []
                 groups[group_key].append(record)
             
-            # 为每个组生成规则名称
-            for group_key, group_records in groups.items():
-                if '思特奇' in group_key:
+            # 按业务系统类型使用不同的计数逻辑
+            for record in records:
+                business_system = record.get('business_system', '')
+                vpc_name = record.get('vpc_name', '默认VPC')
+                
+                if '思特奇' in business_system:
                     # 思特奇：使用全局计数器
                     if not hasattr(self, 'sitech_global_counter'):
                         self.sitech_global_counter = 0
-                    
-                    for record in group_records:
-                        self.sitech_global_counter += 1
-                        rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
-                        record['name'] = rule_name
-                        self.log_message(f"✅ 思特奇记录生成规则名称: {rule_name} (全局序号: {self.sitech_global_counter})")
+                    self.sitech_global_counter += 1
+                    rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
+                    self.log_message(f"✅ 思特奇记录生成规则名称: {rule_name} (全局序号: {self.sitech_global_counter})")
                 else:
                     # 苏研：使用VPC计数器
                     if not hasattr(self, 'vpc_counters'):
                         self.vpc_counters = {}
                     
-                    # 提取VPC名称
-                    vpc_name = group_records[0].get('vpc_name', '默认VPC')
+                    # 清理VPC名称，只保留字母数字部分
                     clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
                     
                     if clean_vpc_name not in self.vpc_counters:
                         self.vpc_counters[clean_vpc_name] = 0
+                    self.vpc_counters[clean_vpc_name] += 1
                     
-                    for record in group_records:
-                        self.vpc_counters[clean_vpc_name] += 1
-                        rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-                        record['name'] = rule_name
-                        self.log_message(f"✅ 苏研记录生成规则名称: {rule_name} (VPC序号: {clean_vpc_name}-{self.vpc_counters[clean_vpc_name]})")
+                    rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+                    self.log_message(f"✅ 苏研记录生成规则名称: {rule_name} (VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
+                
+                record['name'] = rule_name
             
         except Exception as e:
             self.log_message(f"❌ 统一生成规则名称时出错: {e}")
@@ -1881,17 +2027,16 @@ class PolicyProcessor:
             
             # 根据业务系统类型使用不同的计数逻辑
             if '思特奇' in business_system:
-                # 思特奇：使用全局计数器，不看VPC名称
+                # 思特奇：使用全局计数器
                 if not hasattr(self, 'sitech_global_counter'):
                     self.sitech_global_counter = 0
                 self.sitech_global_counter += 1
                 
                 # 生成规则名称
                 rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
-                
                 self.log_message(f"生成规则名称: {rule_name} (思特奇全局序号: {self.sitech_global_counter})")
             else:
-                # 苏研等其他模板：根据VPC名称进行叠加
+                # 苏研：使用VPC计数器
                 if not hasattr(self, 'vpc_counters'):
                     self.vpc_counters = {}
                 
@@ -1904,8 +2049,7 @@ class PolicyProcessor:
                 
                 # 生成规则名称
                 rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-                
-                self.log_message(f"生成规则名称: {rule_name} (苏研VPC序号: {clean_vpc_name}-{self.vpc_counters[clean_vpc_name]})")
+                self.log_message(f"生成规则名称: {rule_name} (苏研VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
             
             return rule_name
         except Exception as e:
@@ -1940,18 +2084,29 @@ class PolicyProcessor:
                 subnet_col = None
                 vpc_name_col = None
                 
+                self.log_message(f"🔍 工作表 '{sheet_name}' 数据分析: 最大行数={sheet.max_row}, 最大列数={sheet.max_column}")
+                
                 for row in range(1, min(10, sheet.max_row + 1)):
+                    row_values = []
                     for col in range(1, sheet.max_column + 1):
                         cell_val = sheet.cell(row=row, column=col).value
+                        row_values.append(str(cell_val) if cell_val is not None else "None")
+                        
                         if cell_val and isinstance(cell_val, str):
-                            if '子网' in cell_val:
+                            if '子网' in cell_val or '网段' in cell_val:
                                 subnet_col = col
                                 header_row = row
+                                self.log_message(f"  🔍 找到子网列: 第{row}行第{col}列 -> '{cell_val}'")
                             elif ('VPC' in cell_val or '名称' in cell_val) and not vpc_name_col:
                                 vpc_name_col = col
+                                self.log_message(f"  🔍 找到VPC名称列: 第{row}行第{col}列 -> '{cell_val}'")
+                    
+                    self.log_message(f"  📋 第{row}行数据: {row_values}")
                     
                     if header_row and subnet_col and vpc_name_col:
                         break
+                
+                self.log_message(f"🔍 表头检测结果: header_row={header_row}, subnet_col={subnet_col}, vpc_name_col={vpc_name_col}")
                 
                 if header_row and subnet_col and vpc_name_col:
                     # 读取数据行
@@ -2044,17 +2199,220 @@ class PolicyProcessor:
     
     
     def match_ip_to_vpc(self, ip_addr: str) -> Tuple[str, str]:
-        """将IP地址匹配到VPC - 使用SmartProcessor的数据"""
+        """将IP地址匹配到VPC - 使用可用的VPC数据"""
         try:
-            # 直接使用SmartProcessor的VPC映射数据
-            if hasattr(self, 'smart_processor') and self.smart_processor:
-                return self.smart_processor.match_ip_to_vpc(ip_addr)
+            # 优先使用主处理器的VPC数据
+            if hasattr(self, 'processor') and self.processor and hasattr(self.processor, 'vpc_data') and self.processor.vpc_data:
+                # 确保VPC映射数据已加载
+                if not hasattr(self.processor, '_vpc_mapping_loaded') or not self.processor._vpc_mapping_loaded:
+                    self.processor.ensure_vpc_mapping_loaded()
+                
+                return self._match_ip_to_vpc_direct_with_processor(ip_addr)
+            
+            # 备用：使用智能处理器的VPC数据
+            elif hasattr(self, 'processor') and self.processor and hasattr(self.processor, 'smart_processor') and self.processor.smart_processor:
+                smart_processor = self.processor.smart_processor
+                if hasattr(smart_processor, 'vpc_data') and smart_processor.vpc_data:
+                    self.log_message("🔍 使用智能处理器VPC数据进行匹配")
+                    return self._match_ip_to_vpc_direct_with_smart_processor(ip_addr, smart_processor)
+            
+            # 最后备用：使用默认VPC
             else:
-                self.log_message("⚠️ SmartProcessor未初始化，使用默认VPC")
+                self.log_message("⚠️ 无可用的VPC数据，使用默认VPC")
                 return '默认业务系统', '默认VPC'
             
         except Exception as e:
             self.log_message(f"❌ IP匹配时出错: {e}")
+            return '默认业务系统', '默认VPC'
+    
+    def _match_ip_to_vpc_direct_with_processor(self, ip_addr: str) -> Tuple[str, str]:
+        """使用主处理器的VPC数据进行IP匹配"""
+        try:
+            # 提取IP候选
+            try:
+                ip_candidates = self.processor._extract_ip_candidates(ip_addr)
+            except AttributeError:
+                # 如果主处理器没有这个方法，使用备用方法
+                ip_candidates = self._extract_ip_candidates_fallback(ip_addr)
+            
+            self.log_message(f"🔍 从 {ip_addr} 提取出 {len(ip_candidates)} 个IP候选")
+            
+            # 遍历所有工作表的VPC映射数据
+            for sheet_name, subnet_map in self.processor.vpc_data.items():
+                for subnet, vpc_name in subnet_map.items():
+                    for ip in ip_candidates[:5]:  # 只检查前5个IP以提高性能
+                        if self._ip_in_subnet(ip, subnet):
+                            self.log_message(f"✅ IP {ip} 匹配到VPC: {vpc_name} (工作表: {sheet_name}, 子网: {subnet})")
+                            return sheet_name, vpc_name
+            
+            # 没有匹配到任何VPC
+            self.log_message(f"⚠️ IP {ip_addr} 未匹配到任何VPC，使用默认VPC")
+            return '默认业务系统', '默认VPC'
+            
+        except Exception as e:
+            self.log_message(f"❌ 使用主处理器IP匹配时出错: {e}")
+            return '默认业务系统', '默认VPC'
+    
+    def _ip_in_subnet(self, ip: str, subnet: str) -> bool:
+        """检查IP是否在子网范围内"""
+        try:
+            import ipaddress
+            ip_addr = ipaddress.IPv4Address(ip)
+            subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
+            return ip_addr in subnet_addr
+        except Exception:
+            return False
+    
+    def _match_ip_to_vpc_direct_with_smart_processor(self, ip_addr: str, smart_processor) -> Tuple[str, str]:
+        """使用智能处理器的VPC数据进行IP匹配"""
+        try:
+            # 提取IP候选
+            try:
+                ip_candidates = smart_processor._extract_ip_candidates(ip_addr)
+            except AttributeError:
+                # 如果智能处理器没有这个方法，使用备用方法
+                ip_candidates = self._extract_ip_candidates_fallback(ip_addr)
+            
+            self.log_message(f"🔍 从 {ip_addr} 提取出 {len(ip_candidates)} 个IP候选")
+            
+            # 遍历所有工作表的VPC映射数据
+            for sheet_name, subnet_map in smart_processor.vpc_data.items():
+                for subnet, vpc_name in subnet_map.items():
+                    for ip in ip_candidates[:5]:  # 只检查前5个IP以提高性能
+                        if self._ip_in_subnet(ip, subnet):
+                            self.log_message(f"✅ IP {ip} 匹配到VPC: {vpc_name} (工作表: {sheet_name}, 子网: {subnet})")
+                            return sheet_name, vpc_name
+            
+            # 没有匹配到任何VPC
+            self.log_message(f"⚠️ IP {ip_addr} 未匹配到任何VPC，使用默认VPC")
+            return '默认业务系统', '默认VPC'
+            
+        except Exception as e:
+            self.log_message(f"❌ 使用智能处理器IP匹配时出错: {e}")
+            return '默认业务系统', '默认VPC'
+    
+    def _match_ip_to_vpc_direct(self, ip_addr: str) -> Tuple[str, str]:
+        """直接使用VPC数据进行IP匹配"""
+        try:
+            # 处理IP范围格式，转换为单个IP进行匹配
+            ip_candidates = self._extract_ip_candidates(ip_addr)
+            self.log_message(f"🔍 从 {ip_addr} 提取出 {len(ip_candidates)} 个IP候选")
+            
+            # 遍历所有工作表的VPC映射数据
+            for sheet_name, subnet_map in self.vpc_data.items():
+                for subnet, vpc_name in subnet_map.items():
+                    for ip in ip_candidates[:5]:  # 只检查前5个IP以提高性能
+                        if self._ip_in_subnet(ip, subnet):
+                            self.log_message(f"✅ IP {ip} 匹配到VPC: {vpc_name} (工作表: {sheet_name}, 子网: {subnet})")
+                            return sheet_name, vpc_name
+            
+            # 没有匹配到任何VPC
+            self.log_message(f"⚠️ IP {ip_addr} 未匹配到任何VPC，使用默认VPC")
+            return '默认业务系统', '默认VPC'
+            
+        except Exception as e:
+            self.log_message(f"❌ 直接IP匹配时出错: {e}")
+            return '默认业务系统', '默认VPC'
+    
+    def _extract_ip_candidates(self, ip_addr_or_range: str) -> List[str]:
+        """从IP地址或范围中提取候选IP地址"""
+        try:
+            candidates = []
+            
+            # 如果是逗号分隔的多个IP范围，分别处理每个范围
+            if ',' in ip_addr_or_range:
+                ranges = ip_addr_or_range.split(',')
+                for range_part in ranges:
+                    range_part = range_part.strip()
+                    if range_part:
+                        # 对每个范围提取IP候选
+                        range_candidates = self._extract_single_range_candidates(range_part)
+                        candidates.extend(range_candidates)
+            
+            # 如果是单个IP范围
+            else:
+                candidates = self._extract_single_range_candidates(ip_addr_or_range)
+            
+            # 去重并返回
+            return list(set(candidates))
+            
+        except Exception as e:
+            self.log_message(f"❌ 提取IP候选时出错: {e}")
+            return [ip_addr_or_range]
+    
+    def _extract_single_range_candidates(self, ip_range: str) -> List[str]:
+        """从单个IP范围中提取候选IP地址"""
+        try:
+            candidates = []
+            
+            # 如果是IP范围，提取起始IP和结束IP
+            if '-' in ip_range:
+                parts = ip_range.split('-')
+                if len(parts) == 2:
+                    start_ip = parts[0].strip()
+                    end_part = parts[1].strip()
+                    
+                    # 添加起始IP
+                    candidates.append(start_ip)
+                    
+                    # 如果结束部分是数字，构造结束IP
+                    if end_part.isdigit():
+                        start_parts = start_ip.split('.')
+                        if len(start_parts) == 4:
+                            end_ip = f"{'.'.join(start_parts[:3])}.{end_part}"
+                            candidates.append(end_ip)
+            
+            # 如果是单个IP，直接使用
+            else:
+                candidates.append(ip_range.strip())
+            
+            return candidates
+            
+        except Exception as e:
+            self.log_message(f"❌ 提取单个范围IP候选时出错: {e}")
+            return [ip_range]
+    
+    def match_ip_or_range_to_vpc(self, ip_addr_or_range: str) -> Tuple[str, str]:
+        """将IP地址或IP范围匹配到VPC"""
+        try:
+            # 检查是否为IP范围
+            if ',' in ip_addr_or_range or '-' in ip_addr_or_range:
+                # 处理IP范围
+                self.log_message(f"🔍 处理IP范围: {ip_addr_or_range}")
+                
+                # 解析IP范围
+                ip_list = self.parse_ip_range(ip_addr_or_range)
+                self.log_message(f"🔍 解析出 {len(ip_list)} 个IP地址")
+                
+                # 对每个IP进行VPC匹配，找到最匹配的VPC
+                vpc_matches = {}
+                for ip in ip_list[:20]:  # 检查前20个IP以提高匹配概率
+                    try:
+                        business_system, vpc = self.match_ip_to_vpc(ip)
+                        self.log_message(f"🔍 IP {ip} -> VPC: {vpc}")
+                        if vpc != '默认VPC':
+                            if vpc not in vpc_matches:
+                                vpc_matches[vpc] = {'count': 0, 'business_system': business_system}
+                            vpc_matches[vpc]['count'] += 1
+                    except Exception as e:
+                        self.log_message(f"⚠️ IP {ip} 匹配失败: {e}")
+                        continue
+                
+                # 选择匹配次数最多的VPC
+                if vpc_matches:
+                    best_vpc = max(vpc_matches.keys(), key=lambda k: vpc_matches[k]['count'])
+                    best_business_system = vpc_matches[best_vpc]['business_system']
+                    self.log_message(f"✅ IP范围匹配到VPC: {best_vpc} (匹配次数: {vpc_matches[best_vpc]['count']})")
+                    return best_business_system, best_vpc
+                else:
+                    self.log_message(f"⚠️ IP范围 {ip_addr_or_range} 无法匹配到任何VPC，使用默认VPC")
+                    return '默认业务系统', '默认VPC'
+            else:
+                # 单个IP地址
+                return self.match_ip_to_vpc(ip_addr_or_range)
+                
+        except Exception as e:
+            self.log_message(f"❌ IP范围匹配时出错: {e}")
             return '默认业务系统', '默认VPC'
     
     def ip_in_subnet(self, ip_addr: str, subnet: str) -> bool:
@@ -2306,14 +2664,14 @@ class PolicyProcessorGUI:
     
     def __init__(self):
         # 获取项目根目录
-        self.project_root = os.path.dirname(os.path.abspath(__file__))
+        self.project_root = get_project_root()
         
         self.root = tk.Tk()
-        self.root.title("网络策略单批量处理工具")
+        self.root.title(f"网络策略单批量处理工具 v{get_version()}")
         self.root.geometry("800x600")
         
         # 配置相关
-        self.config_path = os.path.join(self.project_root, "config.yaml")
+        self.config_path = get_resource_path("config.yaml")
         self.config = {}
         
         # 处理器
@@ -2422,17 +2780,14 @@ class PolicyProcessorGUI:
         self.config = self.processor.load_default_config()
         
         # 设置默认VPC映射文件路径
-        default_vpc_file = os.path.join(self.project_root, "templates", "网段与名称映射表.xlsx")
+        default_vpc_file = get_vpc_mapping_path()
         if os.path.exists(default_vpc_file):
             self.vpc_mapping_var.set(default_vpc_file)
         else:
-            # 尝试其他可能的文件名
-            possible_files = ["vpc_mapping.xlsx", "VPC映射表.xlsx", "网段映射表.xlsx"]
-            for file_name in possible_files:
-                file_path = os.path.join(self.project_root, file_name)
-                if os.path.exists(file_path):
-                    self.vpc_mapping_var.set(file_path)
-                    break
+            # 尝试使用templates目录中的文件
+            templates_vpc_file = os.path.join(get_templates_path(), "网段与名称映射表.xlsx")
+            if os.path.exists(templates_vpc_file):
+                self.vpc_mapping_var.set(templates_vpc_file)
     
     def browse_vpc_mapping(self):
         """浏览VPC映射文件"""
@@ -2497,7 +2852,7 @@ class PolicyProcessorGUI:
             self.log_message(f"✅ 设置VPC映射文件: {vpc_mapping_path}")
         else:
             # 如果没有设置VPC映射文件，尝试使用默认的网段与名称映射表
-            default_vpc_file = os.path.join(self.project_root, "templates", "网段与名称映射表.xlsx")
+            default_vpc_file = get_vpc_mapping_path()
             if os.path.exists(default_vpc_file):
                 self.config['vpc_mapping'] = {
                     'file': default_vpc_file
@@ -2607,7 +2962,7 @@ class PolicyProcessorGUI:
             self.log_message(f"🔄 开始写入模板，来源: {source_file_path}")
             
             # 创建输出目录
-            output_dir = os.path.join(self.project_root, "处理结果")
+            output_dir = get_output_path()
             os.makedirs(output_dir, exist_ok=True)
             
             # 获取模板配置
@@ -2724,14 +3079,391 @@ class PolicyProcessorGUI:
             for i, record in enumerate(records[:3]):
                 self.log_message(f"🔍 记录{i+1}: biz_system={record.get('business_system', '')}, src_addr={record.get('src_addr', '')}, dst_addr={record.get('dst_addr', '')}")
             
+            # 按VPC拆分和分组记录
+            self.log_message("🔄 开始按VPC拆分和分组记录...")
+            grouped_records = self.group_records_by_vpc(records)
+            self.log_message(f"✅ 按VPC分组完成，共 {len(grouped_records)} 个VPC组")
+            
             # All templates are now XLSX, use XLSX method directly
-            self.write_to_xlsx_template(template_file, records)
+            self.write_to_xlsx_template(template_file, grouped_records)
                 
         except Exception as e:
             self.log_message(f"❌ 写入数据到模板时出错: {e}")
             import traceback
             traceback.print_exc()
     
+    def group_records_by_vpc(self, records: List[Dict]) -> List[Dict]:
+        """按VPC拆分和分组记录
+        
+        基于本端标记的VPC匹配逻辑：
+        1. 先合并具有相同源地址和目的地址的记录
+        2. 根据标黄情况决定本端：
+           - 单向标黄：标黄端为本端
+           - 双向标黄：分别以源地址和目的地址作为本端生成记录
+        3. 按本端子网匹配VPC并填充VPC名称
+        """
+        try:
+            # 先按标黄端分组记录，避免合并不同标黄端的记录
+            grouped_by_highlight = self.group_records_by_highlight(records)
+            self.log_message(f"🔄 按标黄端分组，原记录数: {len(records)}, 分组后: {len(grouped_by_highlight)}")
+            
+            final_records = []
+            
+            for key, record_group in grouped_by_highlight.items():
+                # 获取源地址和目的地址（使用组内第一条记录的数据）
+                src_addr = record_group[0].get('src_addr', '')
+                dst_addr = record_group[0].get('dst_addr', '')
+                highlighted_sides = [record.get('highlighted_side', '') for record in record_group]
+                highlighted_sides = [side for side in highlighted_sides if side]  # 过滤空值
+                
+                self.log_message(f"🔍 处理记录组: src={src_addr}, dst={dst_addr}, 标黄端: {highlighted_sides}")
+                
+                # 根据标黄情况决定本端并生成记录
+                if len(highlighted_sides) == 2 and 'src_addr' in highlighted_sides and 'dst_addr' in highlighted_sides:
+                    # 双向标黄：分别以源地址和目的地址作为本端
+                    self.log_message(f"🔄 双向标黄，分别处理源地址和目的地址")
+                    
+                    # 1. 以源地址为本端
+                    src_records = self.process_local_end_records(record_group[0], 'src_addr', src_addr, dst_addr)
+                    final_records.extend(src_records)
+                    
+                    # 2. 以目的地址为本端
+                    dst_records = self.process_local_end_records(record_group[0], 'dst_addr', dst_addr, src_addr)
+                    final_records.extend(dst_records)
+                    
+                elif 'src_addr' in highlighted_sides:
+                    # 源地址标黄：以源地址为本端
+                    self.log_message(f"🔄 源地址标黄，以源地址为本端")
+                    src_records = self.process_local_end_records(record_group[0], 'src_addr', src_addr, dst_addr)
+                    final_records.extend(src_records)
+                    
+                elif 'dst_addr' in highlighted_sides:
+                    # 目的地址标黄：以目的地址为本端
+                    self.log_message(f"🔄 目的地址标黄，以目的地址为本端")
+                    dst_records = self.process_local_end_records(record_group[0], 'dst_addr', dst_addr, src_addr)
+                    final_records.extend(dst_records)
+                    
+                else:
+                    # 无标黄：保持原记录
+                    self.log_message(f"🔄 无标黄，保持原记录")
+                    final_records.append(record_group[0].copy())
+            
+            # 重新生成规则名称
+            try:
+                self.generate_rule_names_for_records(final_records)
+            except Exception as e:
+                self.log_message(f"⚠️ 重新生成规则名称时出错，使用单个生成: {e}")
+                for record in final_records:
+                    if not record.get('name', '').strip():
+                        rule_name = self.generate_rule_name(record)
+                        record['name'] = rule_name
+            
+            self.log_message(f"✅ 按VPC拆分完成，原记录数: {len(records)}, 拆分后记录数: {len(final_records)}")
+            
+            # 显示拆分后的记录信息
+            for i, record in enumerate(final_records[:10]):
+                split_reason = record.get('split_reason', '原记录')
+                self.log_message(f"🔍 拆分后记录{i+1}: VPC={record.get('vpc_name', '')}, src={record.get('src_addr', '')}, dst={record.get('dst_addr', '')}, 原因={split_reason}")
+            
+            return final_records
+            
+        except Exception as e:
+            self.log_message(f"❌ 按VPC拆分记录时出错: {e}")
+            import traceback
+            traceback.print_exc()
+            return records  # 出错时返回原记录
+    
+    def group_records_by_highlight(self, records: List[Dict]) -> Dict[str, List[Dict]]:
+        """按标黄端分组记录
+        
+        将具有相同源地址、目的地址和标黄端的记录分组在一起
+        """
+        try:
+            grouped = {}
+            
+            for record in records:
+                # 使用源地址、目的地址和标黄端作为分组键
+                src_addr = record.get('src_addr', '')
+                dst_addr = record.get('dst_addr', '')
+                highlighted_side = record.get('highlighted_side', '')
+                
+                key = f"{src_addr} -> {dst_addr} ({highlighted_side})"
+                
+                if key not in grouped:
+                    grouped[key] = []
+                grouped[key].append(record)
+            
+            # 合并具有相同源地址和目的地址但不同标黄端的组
+            merged_groups = {}
+            for key, record_list in grouped.items():
+                # 提取基础键（不包含标黄端）
+                if '(' in key and ')' in key:
+                    base_key = key.split('(')[0].strip() + key.split(')')[1]
+                else:
+                    base_key = key
+                
+                if base_key not in merged_groups:
+                    merged_groups[base_key] = []
+                merged_groups[base_key].extend(record_list)
+            
+            self.log_message(f"✅ 按标黄端分组完成，分组数: {len(merged_groups)}")
+            return merged_groups
+            
+        except Exception as e:
+            self.log_message(f"❌ 按标黄端分组时出错: {e}")
+            # 出错时返回单个组
+            return {"default": records}
+    
+    def process_local_end_records(self, record: Dict, local_end: str, local_addr: str, remote_addr: str) -> List[Dict]:
+        """处理本端记录，按本端子网匹配VPC
+        
+        Args:
+            record: 原始记录
+            local_end: 本端类型 ('src_addr' 或 'dst_addr')
+            local_addr: 本端地址
+            remote_addr: 对端地址
+        """
+        try:
+            records = []
+            
+            # 解析本端地址的IP范围
+            local_ranges = self.parse_ip_ranges(local_addr)
+            self.log_message(f"🔍 本端({local_end})地址范围: {local_ranges}")
+            
+            # 为每个本端IP范围生成一条记录
+            for local_range in local_ranges:
+                # 按本端子网匹配VPC
+                business_system, vpc_name = self.match_ip_to_vpc_by_subnet(local_range)
+                self.log_message(f"🔍 本端范围 {local_range} -> VPC: {vpc_name}")
+                
+                # 创建新记录
+                new_record = record.copy()
+                
+                # 设置地址
+                if local_end == 'src_addr':
+                    new_record['src_addr'] = local_range
+                    new_record['dst_addr'] = remote_addr
+                else:
+                    new_record['src_addr'] = remote_addr
+                    new_record['dst_addr'] = local_range
+                
+                # 设置VPC信息（基于本端匹配）
+                new_record['vpc_name'] = vpc_name
+                new_record['business_system'] = business_system
+                new_record['split_reason'] = f"本端({local_end})VPC记录: {local_range} -> VPC: {vpc_name}"
+                
+                self.log_message(f"✅ 生成本端VPC记录: VPC={vpc_name}, 本端={local_range}, 对端={remote_addr}")
+                records.append(new_record)
+            
+            return records
+            
+        except Exception as e:
+            self.log_message(f"❌ 处理本端记录时出错: {e}")
+            return [record.copy()]
+    
+    def _ip_in_subnet(self, ip: str, subnet: str) -> bool:
+        """检查IP是否在子网范围内"""
+        try:
+            import ipaddress
+            ip_addr = ipaddress.IPv4Address(ip)
+            subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
+            return ip_addr in subnet_addr
+        except Exception:
+            return False
+    
+    def match_ip_to_vpc_by_subnet(self, ip_addr_or_range: str) -> Tuple[str, str]:
+        """按子网匹配IP到VPC，支持IP范围"""
+        try:
+            # 直接使用主处理器的VPC数据
+            if hasattr(self, 'processor') and self.processor:
+                self.log_message(f"🔍 检查主处理器状态: processor={self.processor is not None}")
+                
+                # 获取VPC数据
+                if not hasattr(self.processor, '_vpc_mapping_loaded') or not self.processor._vpc_mapping_loaded:
+                    self.log_message("🔍 VPC映射未加载，正在加载...")
+                    self.processor.ensure_vpc_mapping_loaded()
+                else:
+                    self.log_message("🔍 VPC映射已加载")
+                
+                vpc_data = self.processor.vpc_data
+                self.log_message(f"🔍 VPC数据状态: {len(vpc_data) if vpc_data else 0} 个工作表")
+                if vpc_data:
+                    for sheet_name, subnet_map in vpc_data.items():
+                        self.log_message(f"  工作表 '{sheet_name}': {len(subnet_map)} 条子网")
+            else:
+                self.log_message("⚠️ 主处理器未初始化，使用默认VPC")
+                return '默认业务系统', '默认VPC'
+            
+            # 提取IP候选
+            try:
+                ip_candidates = self.processor._extract_ip_candidates(ip_addr_or_range)
+            except AttributeError:
+                # 如果主处理器没有这个方法，使用备用方法
+                ip_candidates = self._extract_ip_candidates_fallback(ip_addr_or_range)
+            self.log_message(f"🔍 从 {ip_addr_or_range} 提取出 {len(ip_candidates)} 个IP候选")
+            
+            # 遍历所有工作表的VPC映射数据
+            for sheet_name, subnet_map in vpc_data.items():
+                for subnet, vpc_name in subnet_map.items():
+                    for ip in ip_candidates[:5]:  # 只检查前5个IP以提高性能
+                        if self._ip_in_subnet(ip, subnet):
+                            self.log_message(f"✅ IP {ip} 匹配到VPC: {vpc_name} (工作表: {sheet_name}, 子网: {subnet})")
+                            return sheet_name, vpc_name
+            
+            # 没有匹配到任何VPC
+            self.log_message(f"⚠️ IP {ip_addr_or_range} 未匹配到任何VPC，使用默认VPC")
+            return '默认业务系统', '默认VPC'
+            
+        except Exception as e:
+            self.log_message(f"❌ 按子网匹配IP时出错: {e}")
+            return '默认业务系统', '默认VPC'
+    
+    def _extract_ip_candidates_fallback(self, ip_addr_or_range: str) -> List[str]:
+        """备用的IP候选提取方法"""
+        try:
+            candidates = []
+            
+            # 如果是逗号分隔的多个IP范围，分别处理每个范围
+            if ',' in ip_addr_or_range:
+                ranges = ip_addr_or_range.split(',')
+                for range_part in ranges:
+                    range_part = range_part.strip()
+                    if range_part:
+                        # 对每个范围提取IP候选
+                        range_candidates = self._extract_single_range_candidates_fallback(range_part)
+                        candidates.extend(range_candidates)
+            
+            # 如果是单个IP范围
+            else:
+                candidates = self._extract_single_range_candidates_fallback(ip_addr_or_range)
+            
+            # 去重并返回
+            return list(set(candidates))
+            
+        except Exception as e:
+            self.log_message(f"❌ 备用IP候选提取时出错: {e}")
+            return [ip_addr_or_range]
+    
+    def _extract_single_range_candidates_fallback(self, ip_range: str) -> List[str]:
+        """备用的单个IP范围候选提取方法"""
+        try:
+            candidates = []
+            
+            # 如果是IP范围，提取起始IP和结束IP
+            if '-' in ip_range:
+                parts = ip_range.split('-')
+                if len(parts) == 2:
+                    start_ip = parts[0].strip()
+                    end_part = parts[1].strip()
+                    
+                    # 添加起始IP
+                    candidates.append(start_ip)
+                    
+                    # 如果结束部分是数字，构造结束IP
+                    if end_part.isdigit():
+                        start_parts = start_ip.split('.')
+                        if len(start_parts) == 4:
+                            end_ip = f"{'.'.join(start_parts[:3])}.{end_part}"
+                            candidates.append(end_ip)
+            
+            # 如果是单个IP，直接使用
+            else:
+                candidates.append(ip_range.strip())
+            
+            return candidates
+            
+        except Exception as e:
+            self.log_message(f"❌ 备用单个范围IP候选提取时出错: {e}")
+            return [ip_range]
+    
+    def merge_duplicate_records(self, records: List[Dict]) -> List[Dict]:
+        """合并具有相同源地址和目的地址的记录"""
+        try:
+            merged_dict = {}
+            
+            for record in records:
+                # 使用源地址和目的地址作为唯一键
+                src_addr = record.get('src_addr', '')
+                dst_addr = record.get('dst_addr', '')
+                key = f"{src_addr} -> {dst_addr}"
+                
+                if key not in merged_dict:
+                    # 第一次遇到这个组合，保存记录
+                    merged_dict[key] = record.copy()
+                    self.log_message(f"🔍 新记录组合: {key}")
+                else:
+                    # 已存在这个组合，跳过
+                    self.log_message(f"⚠️ 跳过重复记录: {key}")
+            
+            merged_records = list(merged_dict.values())
+            self.log_message(f"✅ 记录合并完成，原记录数: {len(records)}, 合并后记录数: {len(merged_records)}")
+            
+            return merged_records
+            
+        except Exception as e:
+            self.log_message(f"❌ 合并记录时出错: {e}")
+            return records  # 出错时返回原记录
+    
+    def smart_match_vpc(self, ip_addr_or_range: str) -> Tuple[str, str]:
+        """智能VPC匹配，支持IP范围和单个IP"""
+        try:
+            # 检查是否为IP范围
+            if ',' in ip_addr_or_range or '-' in ip_addr_or_range:
+                # 处理IP范围
+                self.log_message(f"🔍 处理IP范围: {ip_addr_or_range}")
+                
+                # 解析IP范围
+                ip_list = self._parse_ip_range(ip_addr_or_range)
+                self.log_message(f"🔍 解析出 {len(ip_list)} 个IP地址")
+                
+                # 对每个IP进行VPC匹配，找到最匹配的VPC
+                vpc_matches = {}
+                for ip in ip_list[:10]:  # 检查前10个IP以提高性能
+                    try:
+                        business_system, vpc = self.match_ip_to_vpc(ip)
+                        self.log_message(f"🔍 IP {ip} -> VPC: {vpc}")
+                        if vpc != '默认VPC':
+                            if vpc not in vpc_matches:
+                                vpc_matches[vpc] = {'count': 0, 'business_system': business_system}
+                            vpc_matches[vpc]['count'] += 1
+                    except Exception as e:
+                        self.log_message(f"⚠️ IP {ip} 匹配失败: {e}")
+                        continue
+                
+                # 选择匹配次数最多的VPC
+                if vpc_matches:
+                    best_vpc = max(vpc_matches.keys(), key=lambda k: vpc_matches[k]['count'])
+                    best_business_system = vpc_matches[best_vpc]['business_system']
+                    self.log_message(f"✅ IP范围匹配到VPC: {best_vpc} (匹配次数: {vpc_matches[best_vpc]['count']})")
+                    return best_business_system, best_vpc
+                else:
+                    self.log_message(f"⚠️ IP范围 {ip_addr_or_range} 无法匹配到任何VPC，使用默认VPC")
+                    return '默认业务系统', '默认VPC'
+            else:
+                # 单个IP地址
+                return self.match_ip_to_vpc(ip_addr_or_range)
+                
+        except Exception as e:
+            self.log_message(f"❌ 智能VPC匹配时出错: {e}")
+            return '默认业务系统', '默认VPC'
+    
+    def parse_ip_ranges(self, ip_addr_or_ranges: str) -> List[str]:
+        """解析IP地址范围，返回独立的IP范围列表"""
+        try:
+            if not ip_addr_or_ranges:
+                return []
+            
+            # 按逗号分割
+            ranges = []
+            for part in ip_addr_or_ranges.split(','):
+                part = part.strip()
+                if part:
+                    ranges.append(part)
+            
+            return ranges
+        except Exception as e:
+            self.log_message(f"❌ 解析IP范围时出错: {e}")
+            return [ip_addr_or_ranges]  # 出错时返回原字符串
         
         
     def write_to_xlsx_template(self, template_file: str, records: List[Dict]):
