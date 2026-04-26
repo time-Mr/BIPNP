@@ -3,8 +3,8 @@
 Version information for Policy Processor GUI
 """
 
-VERSION = "1.1.0"
-BUILD_DATE = "2026-04-13"
+VERSION = "2.1.0"
+BUILD_DATE = "2026-04-26"
 AUTHOR = "Policy Processor Team"
 DESCRIPTION = "Network Policy Processor with IP Merging and VPC Mapping"
 

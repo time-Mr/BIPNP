@@ -45,6 +45,10 @@ class PolicyProcessor:
         # 初始化时加载VPC映射数据（延迟到GUI初始化后）
         self._vpc_mapping_loaded = False
         
+        # 初始化计数器
+        self.sitech_global_counter = 0
+        self.vpc_counters = {}
+        
     def log_message(self, message):
         """统一的日志输出"""
         logger.info(message)
@@ -1066,6 +1070,10 @@ class PolicyProcessor:
                         # 如果protocol列是必填，默认TCP
                         record['protocol'] = 'TCP'
                         self.log_message(f"✅ protocol列为必填，默认TCP")
+                    elif protocol_str and '.' in protocol_str and not protocol_str.lower() in ['tcp', 'udp']:
+                        # 如果protocol列是IP地址或其他无效值，默认TCP
+                        record['protocol'] = 'TCP'
+                        self.log_message(f"✅ protocol列是无效值，默认TCP")
                     elif protocol_str:
                         # 其他情况，使用protocol列的值
                         record['protocol'] = protocol_str.upper()
@@ -1977,20 +1985,13 @@ class PolicyProcessor:
                 vpc_name = record.get('vpc_name', '默认VPC')
                 
                 if '思特奇' in business_system:
-                    # 思特奇：使用全局计数器
-                    if not hasattr(self, 'sitech_global_counter'):
-                        self.sitech_global_counter = 0
+                    # 思特奇：使用全局计数器（不初始化，一直递增）
                     self.sitech_global_counter += 1
                     rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
                     self.log_message(f"✅ 思特奇记录生成规则名称: {rule_name} (全局序号: {self.sitech_global_counter})")
                 else:
-                    # 苏研：使用VPC计数器
-                    if not hasattr(self, 'vpc_counters'):
-                        self.vpc_counters = {}
-                    
-                    # 清理VPC名称，只保留字母数字部分
+                    # 苏研：使用VPC计数器（每个VPC独立计数，持续递增）
                     clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
-                    
                     if clean_vpc_name not in self.vpc_counters:
                         self.vpc_counters[clean_vpc_name] = 0
                     self.vpc_counters[clean_vpc_name] += 1
@@ -2002,7 +2003,7 @@ class PolicyProcessor:
             
         except Exception as e:
             self.log_message(f"❌ 统一生成规则名称时出错: {e}")
-            # 出错时给所有记录设置默认名称
+# 出错时给所有记录设置默认名称
             for record in records:
                 if not record.get('name', '').strip():
                     record['name'] = f"{datetime.now().strftime('%y%m%d')}-wz-pl-1"
@@ -2017,37 +2018,48 @@ class PolicyProcessor:
             from datetime import datetime
             import re
             
-            # 获取当前时间
             now = datetime.now()
-            time_str = now.strftime("%Y%m%d")  # 如20240321表示2024年3月21日
+            time_str = now.strftime("%Y%m%d")
             
-            # 获取业务系统和VPC名称
             business_system = record.get('business_system', '')
             vpc_name = record.get('vpc_name', '默认VPC')
+            clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
+            
+            if '思特奇' in business_system:
+                self.sitech_global_counter += 1
+                rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
+            elif clean_vpc_name not in self.vpc_counters:
+                self.vpc_counters[clean_vpc_name] = 0
+                self.vpc_counters[clean_vpc_name] += 1
+                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+            else:
+                self.vpc_counters[clean_vpc_name] += 1
+                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+            
+            return rule_name
+        except Exception as e:
+            self.log_message(f"ERROR generating rule name: {e}")
+            return f"{datetime.now().strftime('%y%m%d')}-wz-pl-1"
             
             # 根据业务系统类型使用不同的计数逻辑
             if '思特奇' in business_system:
-                # 思特奇：使用全局计数器
-                if not hasattr(self, 'sitech_global_counter'):
-                    self.sitech_global_counter = 0
+                # 思特奇：使用全局计数器（不初始化，一直递增）
                 self.sitech_global_counter += 1
                 
                 # 生成规则名称
                 rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
                 self.log_message(f"生成规则名称: {rule_name} (思特奇全局序号: {self.sitech_global_counter})")
-            else:
-                # 苏研：使用VPC计数器
-                if not hasattr(self, 'vpc_counters'):
-                    self.vpc_counters = {}
-                
-                # 清理VPC名称，只保留字母数字部分
-                clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
-                
-                if clean_vpc_name not in self.vpc_counters:
-                    self.vpc_counters[clean_vpc_name] = 0
+            elif clean_vpc_name not in self.vpc_counters:
+                # 苏研：使用VPC计数器（每个VPC独立计数，持续递增）
+                self.vpc_counters[clean_vpc_name] = 0
                 self.vpc_counters[clean_vpc_name] += 1
                 
                 # 生成规则名称
+                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+                self.log_message(f"生成规则名称: {rule_name} (苏研VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
+            else:
+                # 苏研：VPC已存在，直接递增
+                self.vpc_counters[clean_vpc_name] += 1
                 rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
                 self.log_message(f"生成规则名称: {rule_name} (苏研VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
             
@@ -2254,12 +2266,21 @@ class PolicyProcessor:
             return '默认业务系统', '默认VPC'
     
     def _ip_in_subnet(self, ip: str, subnet: str) -> bool:
-        """检查IP是否在子网范围内"""
+        """检查IP或CIDR是否在子网范围内"""
         try:
             import ipaddress
-            ip_addr = ipaddress.IPv4Address(ip)
-            subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
-            return ip_addr in subnet_addr
+            # 检查输入是否是CIDR格式
+            if '/' in ip:
+                # 输入是CIDR，转换为网络进行检查
+                input_network = ipaddress.IPv4Network(ip, strict=False)
+                subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
+                # 检查两个网络是否有交集（任一包含或完全包含）
+                return input_network.subnet_of(subnet_addr) or subnet_addr.subnet_of(input_network)
+            else:
+                # 输入是单个IP
+                ip_addr = ipaddress.IPv4Address(ip)
+                subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
+                return ip_addr in subnet_addr
         except Exception:
             return False
     
@@ -2434,8 +2455,10 @@ class PolicyProcessor:
     def find_business_system(self, record: Dict, primary_ip_field: str = None) -> Tuple[str, str]:
         """根据IP地址查找业务系统和VPC名称"""
         try:
-            # 确保VPC映射数据已加载
-            if not hasattr(self.smart_processor, 'vpc_mapping') or not self.smart_processor.vpc_mapping:
+            # 确保VPC映射数据已加载（检查vpc_mapping或vpc_data）
+            vpc_loaded = (hasattr(self.smart_processor, 'vpc_mapping') and self.smart_processor.vpc_mapping) or \
+                       (hasattr(self.smart_processor, 'vpc_data') and self.smart_processor.vpc_data)
+            if not vpc_loaded:
                 self.log_message("⚠️ VPC映射数据未加载，使用默认VPC")
                 return '默认业务系统', '默认VPC'
             
@@ -2551,8 +2574,10 @@ class PolicyProcessorGUI:
     def find_business_system(self, record: Dict, primary_ip_field: str = None) -> Tuple[str, str]:
         """根据IP地址查找业务系统和VPC名称"""
         try:
-            # 确保VPC映射数据已加载
-            if not hasattr(self.smart_processor, 'vpc_mapping') or not self.smart_processor.vpc_mapping:
+            # 确保VPC映射数据已加载（检查vpc_mapping或vpc_data）
+            vpc_loaded = (hasattr(self.smart_processor, 'vpc_mapping') and self.smart_processor.vpc_mapping) or \
+                       (hasattr(self.smart_processor, 'vpc_data') and self.smart_processor.vpc_data)
+            if not vpc_loaded:
                 self.log_message("⚠️ VPC映射数据未加载，使用默认VPC")
                 return '默认业务系统', '默认VPC'
             
@@ -2676,6 +2701,10 @@ class PolicyProcessorGUI:
         
         # 处理器
         self.processor = PolicyProcessor(gui_callback=self.log_message)
+        
+        # 初始化思特奇全局计数器和VPC计数器（在程序运行期间保持递增）
+        self.sitech_global_counter = 0
+        self.vpc_counters = {}
         
         # 文件列表
         self.selected_files = []
@@ -3148,15 +3177,35 @@ class PolicyProcessorGUI:
                     self.log_message(f"🔄 无标黄，保持原记录")
                     final_records.append(record_group[0].copy())
             
-            # 重新生成规则名称
+            # 为拆分后的记录生成唯一的规则名称
             try:
-                self.generate_rule_names_for_records(final_records)
-            except Exception as e:
-                self.log_message(f"⚠️ 重新生成规则名称时出错，使用单个生成: {e}")
+                from datetime import datetime
+                time_str = datetime.now().strftime("%Y%m%d")
+                import re
+                
                 for record in final_records:
-                    if not record.get('name', '').strip():
-                        rule_name = self.generate_rule_name(record)
-                        record['name'] = rule_name
+                    vpc_name = record.get('vpc_name', '默认VPC')
+                    business_system = record.get('business_system', '')
+                    clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
+                    
+                    # 思特奇：始终重新生成全局唯一序号
+                    if '思特奇' in business_system:
+                        self.sitech_global_counter += 1
+                        record['name'] = f"{time_str}-wz-pl-{self.sitech_global_counter}"
+                        self.log_message(f"✅ 思特奇拆分记录生成规则名称: {record['name']} (全局序号: {self.sitech_global_counter})")
+                    else:
+                        # 苏研：如果没有名称或VPC变化了才重新生成
+                        existing_name = record.get('name', '').strip()
+                        if existing_name:
+                            self.log_message(f"✅ 保留已有规则名称: {existing_name} (VPC: {vpc_name})")
+                            continue
+                        if clean_vpc_name not in self.vpc_counters:
+                            self.vpc_counters[clean_vpc_name] = 0
+                        self.vpc_counters[clean_vpc_name] += 1
+                        record['name'] = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+                        self.log_message(f"✅ 苏研拆分记录生成规则名称: {record['name']} (VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
+            except Exception as e:
+                self.log_message(f"⚠️ 重新生成规则名称时出错: {e}")
             
             self.log_message(f"✅ 按VPC拆分完成，原记录数: {len(records)}, 拆分后记录数: {len(final_records)}")
             
@@ -3247,11 +3296,11 @@ class PolicyProcessorGUI:
                     new_record['src_addr'] = remote_addr
                     new_record['dst_addr'] = local_range
                 
-                # 设置VPC信息（基于本端匹配）
+# 设置VPC信息（基于本端匹配）
                 new_record['vpc_name'] = vpc_name
                 new_record['business_system'] = business_system
                 new_record['split_reason'] = f"本端({local_end})VPC记录: {local_range} -> VPC: {vpc_name}"
-                
+
                 self.log_message(f"✅ 生成本端VPC记录: VPC={vpc_name}, 本端={local_range}, 对端={remote_addr}")
                 records.append(new_record)
             
@@ -3262,12 +3311,21 @@ class PolicyProcessorGUI:
             return [record.copy()]
     
     def _ip_in_subnet(self, ip: str, subnet: str) -> bool:
-        """检查IP是否在子网范围内"""
+        """检查IP或CIDR是否在子网范围内"""
         try:
             import ipaddress
-            ip_addr = ipaddress.IPv4Address(ip)
-            subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
-            return ip_addr in subnet_addr
+            # 检查输入是否是CIDR格式
+            if '/' in ip:
+                # 输入是CIDR，转换为网络进行检查
+                input_network = ipaddress.IPv4Network(ip, strict=False)
+                subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
+                # 检查两个网络是否有交集（任一包含或完全包含）
+                return input_network.subnet_of(subnet_addr) or subnet_addr.subnet_of(input_network)
+            else:
+                # 输入是单个IP
+                ip_addr = ipaddress.IPv4Address(ip)
+                subnet_addr = ipaddress.IPv4Network(subnet, strict=False)
+                return ip_addr in subnet_addr
         except Exception:
             return False
     
