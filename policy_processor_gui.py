@@ -904,10 +904,10 @@ class PolicyProcessor:
                 header_value = sheet.cell(row=1, column=check_col).value
                 if header_value:
                     header_str = str(header_value).strip()
-                    if header_str == "从":
-                        src_port_from_col = src_port_col
-                    elif header_str == "到":
-                        src_port_to_col = src_port_col
+                    if "从" in header_str:
+                        src_port_from_col = check_col
+                    elif "到" in header_str:
+                        src_port_to_col = check_col
         
         # 检查目的端口字段是否包含"从"和"到"
         if 'dst_port' in col_indices:
@@ -917,10 +917,10 @@ class PolicyProcessor:
                 header_value = sheet.cell(row=1, column=check_col).value
                 if header_value:
                     header_str = str(header_value).strip()
-                    if header_str == "从":
-                        dst_port_from_col = dst_port_col
-                    elif header_str == "到":
-                        dst_port_to_col = dst_port_col
+                    if "从" in header_str:
+                        dst_port_from_col = check_col
+                    elif "到" in header_str:
+                        dst_port_to_col = check_col
         
         self.log_message(f"🔍 端口列检测结果: src_from={src_port_from_col}, src_to={src_port_to_col}, dst_from={dst_port_from_col}, dst_to={dst_port_to_col}")
         
@@ -1116,7 +1116,7 @@ class PolicyProcessor:
                 # 检查第2行的"从"和"到"
                 if header_row2:
                     header_str = str(header_row2).strip()
-                    if header_str == "从":
+                    if "从" in header_str:
                         # 检查这一列是在源端口区域还是目的端口区域
                         # 通过第1行的表头来判断
                         if header_row1:
@@ -1125,7 +1125,7 @@ class PolicyProcessor:
                                 src_port_from_col = col
                             elif "目的端口" in header1_str:
                                 dst_port_from_col = col
-                    elif header_str == "到":
+                    elif "到" in header_str:
                         # 检查这一列是在源端口区域还是目的端口区域
                         # 通过第1行的表头来判断
                         if header_row1:
