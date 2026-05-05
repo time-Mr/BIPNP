@@ -1043,45 +1043,53 @@ class PolicyProcessor:
             # 特殊处理：合并协议数据（动态检查协议列位置）
             current_row = getattr(self, 'current_processing_row', 4)
             if hasattr(self, 'current_sheet'):
-                # 检查protocol字段映射的列和相邻列
-                protocol_col = self.current_col_indices.get('protocol', 8)  # 默认第8列
-                app_protocol_col = self.current_col_indices.get('app_protocol', 9)  # 默认第9列
-                
-                # 检查protocol列和app_protocol列的数据
-                protocol_value = self.current_sheet.cell(row=current_row, column=protocol_col).value
-                app_protocol_value = self.current_sheet.cell(row=current_row, column=app_protocol_col).value
-                
-                if protocol_value or app_protocol_value:
-                    protocol_str = str(protocol_value).strip() if protocol_value else ''
-                    app_protocol_str = str(app_protocol_value).strip() if app_protocol_value else ''
+                if 'protocol' in self.current_col_indices:
+                    # 有明确的协议列映射
+                    protocol_col = self.current_col_indices['protocol']
+                    app_protocol_col = self.current_col_indices.get('app_protocol', protocol_col + 1)
                     
-                    self.log_message(f"🔍 协议数据: protocol列={repr(protocol_str)}, app_protocol列={repr(app_protocol_str)}")
+                    protocol_value = self.current_sheet.cell(row=current_row, column=protocol_col).value
+                    app_protocol_value = self.current_sheet.cell(row=current_row, column=app_protocol_col).value
                     
-                    # 协议合并逻辑
-                    if app_protocol_str.lower() == 'udp':
-                        # 如果app_protocol列是UDP，使用UDP
+                    if protocol_value or app_protocol_value:
+                        protocol_str = str(protocol_value).strip() if protocol_value else ''
+                        app_protocol_str = str(app_protocol_value).strip() if app_protocol_value else ''
+                        
+                        self.log_message(f"🔍 协议数据: protocol列={repr(protocol_str)}, app_protocol列={repr(app_protocol_str)}")
+                        
+                        if app_protocol_str.lower() == 'udp':
+                            record['protocol'] = 'UDP'
+                            self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
+                        elif protocol_str.lower() in ['tcp', 'udp']:
+                            record['protocol'] = protocol_str.upper()
+                            self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
+                        elif protocol_str.lower() in ['必填']:
+                            record['protocol'] = 'TCP'
+                            self.log_message(f"✅ protocol列为必填，默认TCP")
+                        elif protocol_str and '.' in protocol_str and not protocol_str.lower() in ['tcp', 'udp']:
+                            record['protocol'] = 'TCP'
+                            self.log_message(f"✅ protocol列是无效值，默认TCP")
+                        elif protocol_str:
+                            record['protocol'] = protocol_str.upper()
+                            self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
+                        elif app_protocol_str:
+                            record['protocol'] = app_protocol_str.upper()
+                            self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
+                else:
+                    # 无协议列映射，从端口数据中提取协议或默认TCP
+                    dst_port = record.get('dst_port', '')
+                    src_port = record.get('src_port', '')
+                    port_data = f"{dst_port},{src_port}".upper()
+                    
+                    if 'ICMP' in port_data:
+                        record['protocol'] = 'ICMP'
+                        self.log_message(f"✅ 从端口数据检测到ICMP")
+                    elif 'UDP' in port_data:
                         record['protocol'] = 'UDP'
-                        self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
-                    elif protocol_str.lower() in ['tcp', 'udp']:
-                        # 如果protocol列是TCP或UDP，直接使用
-                        record['protocol'] = protocol_str.upper()
-                        self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
-                    elif protocol_str.lower() in ['必填']:
-                        # 如果protocol列是必填，默认TCP
+                        self.log_message(f"✅ 从端口数据检测到UDP")
+                    else:
                         record['protocol'] = 'TCP'
-                        self.log_message(f"✅ protocol列为必填，默认TCP")
-                    elif protocol_str and '.' in protocol_str and not protocol_str.lower() in ['tcp', 'udp']:
-                        # 如果protocol列是IP地址或其他无效值，默认TCP
-                        record['protocol'] = 'TCP'
-                        self.log_message(f"✅ protocol列是无效值，默认TCP")
-                    elif protocol_str:
-                        # 其他情况，使用protocol列的值
-                        record['protocol'] = protocol_str.upper()
-                        self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
-                    elif app_protocol_str:
-                        # 最后尝试app_protocol列
-                        record['protocol'] = app_protocol_str.upper()
-                        self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
+                        self.log_message(f"✅ 无协议列，默认TCP")
             
             # 特殊处理：检查目的地址映射IP列（哈池文件的特殊情况）
             if not record.get('dst_addr') or not record.get('dst_addr').strip():
