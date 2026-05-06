@@ -150,7 +150,7 @@ class PolicyProcessor:
         
         try:
             # 1. 标准化分隔符，统一使用英文逗号
-            ip_str = str(ip_str).replace('\n', ',').replace('、', ',').replace('，', ',').replace(' ', ',')
+            ip_str = str(ip_str).replace('\n', ',').replace('、', ',').replace('，', ',').replace(';', ',').replace(' ', ',')
             
             # 2. 分割并清理IP地址
             ip_parts = [part.strip() for part in ip_str.split(',') if part.strip()]
@@ -199,78 +199,9 @@ class PolicyProcessor:
             return ip_str  # 如果处理失败，返回原始值
     
     def _merge_ips_to_networks(self, ip_list: List[str]) -> List[str]:
-        """将IP地址列表合并为最优的子网
-        
-        Args:
-            ip_list: 已排序的唯一IP地址列表
-            
-        Returns:
-            合并后的子网列表
-        """
-        if not ip_list:
-            return []
-        
-        try:
-            # 分离单个IP和CIDR网络
-            single_ips = []
-            cidr_networks = []
-            
-            for ip in ip_list:
-                if '/' in ip:
-                    # 已经是CIDR格式，直接添加到结果
-                    cidr_networks.append(ip)
-                else:
-                    # 单个IP地址，准备合并
-                    single_ips.append(ip)
-            
-            # 对单个IP进行去重，避免重复
-            single_ips = list(dict.fromkeys(single_ips))
-            
-            # 如果没有单个IP需要合并，直接返回
-            if not single_ips:
-                return cidr_networks
-            
-            # 将单个IP地址转换为整数
-            ip_ints = [int(ipaddress.IPv4Address(ip)) for ip in single_ips]
-            
-            # 合并连续的IP地址为子网
-            merged_networks = []
-            i = 0
-            
-            while i < len(ip_ints):
-                start_ip = ip_ints[i]
-                
-                # 尝试找到最大的连续范围
-                max_end = start_ip
-                j = i + 1
-                
-                while j < len(ip_ints) and ip_ints[j] == max_end + 1:
-                    max_end = ip_ints[j]
-                    j += 1
-                
-                # 计算最佳子网掩码
-                best_network = self._find_best_network(start_ip, max_end)
-                
-                if best_network:
-                    # 处理可能的多个子网（逗号分隔）
-                    if ',' in best_network:
-                        subnets = best_network.split(',')
-                        merged_networks.extend(subnets)
-                    else:
-                        merged_networks.append(best_network)
-                    i = j  # 跳过已处理的IP
-                else:
-                    # 如果无法合并，添加范围内的所有单个IP
-                    for k in range(i, j):
-                        merged_networks.append(str(ipaddress.IPv4Address(ip_ints[k])))
-                    i = j  # 跳过已处理的IP
-            
-            # 合并CIDR网络和合并后的网络
-            return cidr_networks + merged_networks
-            
-        except Exception as e:
-            self.log_message(f"❌ 子网合并失败: {e}")
-            return ip_list
+        """将IP地址列表合并为最优的子网（使用75%覆盖阈值避免重叠）"""
+        from data_utils import merge_ips_to_networks
+        return merge_ips_to_networks(ip_list, coverage_threshold=0.75)
     
     def _find_best_network(self, start_int: int, end_int: int) -> Optional[str]:
         """找到包含指定IP范围的最佳子网
@@ -904,10 +835,10 @@ class PolicyProcessor:
                 header_value = sheet.cell(row=1, column=check_col).value
                 if header_value:
                     header_str = str(header_value).strip()
-                    if "从" in header_str:
-                        src_port_from_col = check_col
-                    elif "到" in header_str:
-                        src_port_to_col = check_col
+                    if header_str == "从":
+                        src_port_from_col = src_port_col
+                    elif header_str == "到":
+                        src_port_to_col = src_port_col
         
         # 检查目的端口字段是否包含"从"和"到"
         if 'dst_port' in col_indices:
@@ -917,10 +848,10 @@ class PolicyProcessor:
                 header_value = sheet.cell(row=1, column=check_col).value
                 if header_value:
                     header_str = str(header_value).strip()
-                    if "从" in header_str:
-                        dst_port_from_col = check_col
-                    elif "到" in header_str:
-                        dst_port_to_col = check_col
+                    if header_str == "从":
+                        dst_port_from_col = dst_port_col
+                    elif header_str == "到":
+                        dst_port_to_col = dst_port_col
         
         self.log_message(f"🔍 端口列检测结果: src_from={src_port_from_col}, src_to={src_port_to_col}, dst_from={dst_port_from_col}, dst_to={dst_port_to_col}")
         
@@ -1043,53 +974,45 @@ class PolicyProcessor:
             # 特殊处理：合并协议数据（动态检查协议列位置）
             current_row = getattr(self, 'current_processing_row', 4)
             if hasattr(self, 'current_sheet'):
-                if 'protocol' in self.current_col_indices:
-                    # 有明确的协议列映射
-                    protocol_col = self.current_col_indices['protocol']
-                    app_protocol_col = self.current_col_indices.get('app_protocol', protocol_col + 1)
+                # 检查protocol字段映射的列和相邻列
+                protocol_col = self.current_col_indices.get('protocol', 8)  # 默认第8列
+                app_protocol_col = self.current_col_indices.get('app_protocol', 9)  # 默认第9列
+                
+                # 检查protocol列和app_protocol列的数据
+                protocol_value = self.current_sheet.cell(row=current_row, column=protocol_col).value
+                app_protocol_value = self.current_sheet.cell(row=current_row, column=app_protocol_col).value
+                
+                if protocol_value or app_protocol_value:
+                    protocol_str = str(protocol_value).strip() if protocol_value else ''
+                    app_protocol_str = str(app_protocol_value).strip() if app_protocol_value else ''
                     
-                    protocol_value = self.current_sheet.cell(row=current_row, column=protocol_col).value
-                    app_protocol_value = self.current_sheet.cell(row=current_row, column=app_protocol_col).value
+                    self.log_message(f"🔍 协议数据: protocol列={repr(protocol_str)}, app_protocol列={repr(app_protocol_str)}")
                     
-                    if protocol_value or app_protocol_value:
-                        protocol_str = str(protocol_value).strip() if protocol_value else ''
-                        app_protocol_str = str(app_protocol_value).strip() if app_protocol_value else ''
-                        
-                        self.log_message(f"🔍 协议数据: protocol列={repr(protocol_str)}, app_protocol列={repr(app_protocol_str)}")
-                        
-                        if app_protocol_str.lower() == 'udp':
-                            record['protocol'] = 'UDP'
-                            self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
-                        elif protocol_str.lower() in ['tcp', 'udp']:
-                            record['protocol'] = protocol_str.upper()
-                            self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
-                        elif protocol_str.lower() in ['必填']:
-                            record['protocol'] = 'TCP'
-                            self.log_message(f"✅ protocol列为必填，默认TCP")
-                        elif protocol_str and '.' in protocol_str and not protocol_str.lower() in ['tcp', 'udp']:
-                            record['protocol'] = 'TCP'
-                            self.log_message(f"✅ protocol列是无效值，默认TCP")
-                        elif protocol_str:
-                            record['protocol'] = protocol_str.upper()
-                            self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
-                        elif app_protocol_str:
-                            record['protocol'] = app_protocol_str.upper()
-                            self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
-                else:
-                    # 无协议列映射，从端口数据中提取协议或默认TCP
-                    dst_port = record.get('dst_port', '')
-                    src_port = record.get('src_port', '')
-                    port_data = f"{dst_port},{src_port}".upper()
-                    
-                    if 'ICMP' in port_data:
-                        record['protocol'] = 'ICMP'
-                        self.log_message(f"✅ 从端口数据检测到ICMP")
-                    elif 'UDP' in port_data:
+                    # 协议合并逻辑
+                    if app_protocol_str.lower() == 'udp':
+                        # 如果app_protocol列是UDP，使用UDP
                         record['protocol'] = 'UDP'
-                        self.log_message(f"✅ 从端口数据检测到UDP")
-                    else:
+                        self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
+                    elif protocol_str.lower() in ['tcp', 'udp']:
+                        # 如果protocol列是TCP或UDP，直接使用
+                        record['protocol'] = protocol_str.upper()
+                        self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
+                    elif protocol_str.lower() in ['必填']:
+                        # 如果protocol列是必填，默认TCP
                         record['protocol'] = 'TCP'
-                        self.log_message(f"✅ 无协议列，默认TCP")
+                        self.log_message(f"✅ protocol列为必填，默认TCP")
+                    elif protocol_str and '.' in protocol_str and not protocol_str.lower() in ['tcp', 'udp']:
+                        # 如果protocol列是IP地址或其他无效值，默认TCP
+                        record['protocol'] = 'TCP'
+                        self.log_message(f"✅ protocol列是无效值，默认TCP")
+                    elif protocol_str:
+                        # 其他情况，使用protocol列的值
+                        record['protocol'] = protocol_str.upper()
+                        self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
+                    elif app_protocol_str:
+                        # 最后尝试app_protocol列
+                        record['protocol'] = app_protocol_str.upper()
+                        self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
             
             # 特殊处理：检查目的地址映射IP列（哈池文件的特殊情况）
             if not record.get('dst_addr') or not record.get('dst_addr').strip():
@@ -1116,7 +1039,7 @@ class PolicyProcessor:
                 # 检查第2行的"从"和"到"
                 if header_row2:
                     header_str = str(header_row2).strip()
-                    if "从" in header_str:
+                    if header_str == "从":
                         # 检查这一列是在源端口区域还是目的端口区域
                         # 通过第1行的表头来判断
                         if header_row1:
@@ -1125,7 +1048,7 @@ class PolicyProcessor:
                                 src_port_from_col = col
                             elif "目的端口" in header1_str:
                                 dst_port_from_col = col
-                    elif "到" in header_str:
+                    elif header_str == "到":
                         # 检查这一列是在源端口区域还是目的端口区域
                         # 通过第1行的表头来判断
                         if header_row1:
@@ -1178,6 +1101,9 @@ class PolicyProcessor:
             
             # 拆分包含ICMP的端口记录（在设置默认值之前进行）
             self.log_message(f"🔍 检查ICMP拆分: dst_port='{record.get('dst_port', '')}'")
+            
+            # 在 split_icmp_ports 之前清除 needs_icmp 标记，避免后续重复生成
+            record['needs_icmp'] = False
             split_records = self.split_icmp_ports(record)
             
             # 设置默认值
@@ -1261,64 +1187,74 @@ class PolicyProcessor:
     
     def split_icmp_ports(self, record: Dict) -> List[Dict]:
         """拆分包含ICMP的端口记录
-        
+
+        当端口字段包含"22,ICMP,3306,1521,1525"这样的混合格式时：
+        - 拆分为TCP记录（端口 22,3306,1521,1525）和ICMP记录（无端口）
+        - 确保两个记录都有正确的协议设置
+
         Args:
             record: 原始记录
-            
+
         Returns:
             拆分后的记录列表，可能包含多条记录
         """
         try:
-            # 获取端口字段（原始值，未解析）
             dst_port = record.get('dst_port', '')
             src_port = record.get('src_port', '')
             protocol = record.get('protocol', '').upper()
-            
-            # 如果协议已经是ICMP，直接返回原记录
+
             if protocol == 'ICMP':
                 return [record]
-            
-            # 检查端口中是否包含ICMP（在原始字符串中检查）
-            has_icmp = False
-            other_ports = []
-            
-            if dst_port:
-                # 在原始字符串中检查ICMP
-                dst_ports = [p.strip() for p in dst_port.split(',') if p.strip()]
-                has_icmp = 'ICMP' in [p.upper() for p in dst_ports]
-                other_ports = [p for p in dst_ports if p.upper() != 'ICMP']
-            
-            if not has_icmp:
-                # 没有ICMP，直接返回原记录
+
+            def split_port_field(port_str):
+                if not port_str:
+                    return []
+                parts = [p.strip() for p in re.split(r'[,，;、\n]', port_str) if p.strip()]
+                icmp_parts = [p for p in parts if p.upper() == 'ICMP']
+                other_parts = [p for p in parts if p.upper() != 'ICMP']
+                return icmp_parts, other_parts
+
+            dst_icmp, dst_other = split_port_field(dst_port)
+            src_icmp, src_other = split_port_field(src_port)
+
+            has_icmp_in_ports = bool(dst_icmp) or bool(src_icmp)
+
+            if not has_icmp_in_ports:
                 return [record]
-            
-            # 有ICMP，需要拆分记录
+
             result_records = []
-            
-            # 1. 创建ICMP记录
+
+            # 创建TCP记录（当有非ICMP端口时）
+            has_tcp_ports = bool(dst_other) or bool(src_other)
+            if has_tcp_ports:
+                tcp_record = record.copy()
+                if protocol not in ('ICMP',):
+                    tcp_record['protocol'] = protocol or 'TCP'
+                else:
+                    tcp_record['protocol'] = 'TCP'
+                tcp_record['dst_port'] = ','.join(dst_other) if dst_other else (
+                    record.get('dst_port', '1:65535'))
+                if not dst_other:
+                    tcp_record['dst_port'] = '1:65535'
+                result_records.append(tcp_record)
+
+            # 创建ICMP记录
             icmp_record = record.copy()
             icmp_record['protocol'] = 'ICMP'
             icmp_record['src_port'] = ''
             icmp_record['dst_port'] = ''
-            # 保持原规则名称，不重新生成
-            self.log_message(f"✅ ICMP记录使用规则名称: {icmp_record.get('name', '')}")
             result_records.append(icmp_record)
-            
-            # 2. 创建其他端口记录（如果有）
-            if other_ports:
-                other_record = record.copy()
-                other_record['dst_port'] = ','.join(other_ports)
-                # 保持原规则名称，不重新生成
-                self.log_message(f"✅ 其他端口记录使用规则名称: {other_record.get('name', '')}")
-                result_records.append(other_record)
-            
-            self.log_message(f"✅ 拆分ICMP端口记录: 原端口={dst_port} -> ICMP记录 + 其他端口记录={','.join(other_ports)}")
-            
+
+            self.log_message(
+                f"✅ 拆分ICMP端口记录: 原端口={dst_port} -> "
+                f"TCP记录={'是' if has_tcp_ports else '否'} + ICMP记录"
+            )
+
             return result_records
-            
+
         except Exception as e:
             self.log_message(f"❌ 拆分ICMP端口记录时出错: {e}")
-            return [record]  # 出错时返回原记录
+            return [record]
     
     def is_carrier_network_row(self, row: int, sheet) -> bool:
         """检查指定行是否为承载网行（检查第15列的网络类型）"""
@@ -1500,9 +1436,9 @@ class PolicyProcessor:
         try:
             if not ip_addr or not vpc_name:
                 return False
-            
+
             # 处理多个IP地址
-            ip_str = ip_addr.replace('\n', ',').replace('、', ',').replace('，', ',')
+            ip_str = ip_addr.replace('\n', ',').replace('、', ',').replace('，', ',').replace(';', ',')
             ip_list = [ip.strip() for ip in ip_str.split(',') if ip.strip()]
             
             for ip in ip_list:
@@ -1819,8 +1755,7 @@ class PolicyProcessor:
             return ip_str
         
         import re
-        # 处理多个IP地址，每个都可能包含范围
-        ip_parts = [part.strip() for part in ip_str.replace('\n', ',').split(',') if part.strip()]
+        ip_parts = [part.strip() for part in ip_str.replace('\n', ',').replace(';', ',').split(',') if part.strip()]
         expanded_ips = []
         
         for part in ip_parts:
@@ -1957,124 +1892,47 @@ class PolicyProcessor:
             return '1:65535'
     
     def generate_rule_names_for_records(self, records: List[Dict]) -> None:
-        """为记录列表统一生成规则名称
+        """延迟生成规则名称 - 记录暂时不生成名称，留待最终输出阶段统一生成
         
-        按照业务系统和VPC分组，分别生成规则名称
+        名称生成逻辑移至 write_data_to_template() 中的 generate_final_rule_names()
         """
-        try:
-            from datetime import datetime
-            import re
-            
-            # 获取当前时间
-            now = datetime.now()
-            time_str = now.strftime("%Y%m%d")
-            
-            # 按业务系统和VPC分组
-            groups = {}
-            for record in records:
-                business_system = record.get('business_system', '')
-                vpc_name = record.get('vpc_name', '默认VPC')
-                
-                # 根据业务系统类型确定分组键
-                if '思特奇' in business_system:
-                    group_key = '思特奇_global'
-                else:
-                    # 苏研等其他模板：根据VPC名称分组
-                    clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
-                    group_key = f'苏研_{clean_vpc_name}'
-                
-                if group_key not in groups:
-                    groups[group_key] = []
-                groups[group_key].append(record)
-            
-            # 按业务系统类型使用不同的计数逻辑
-            for record in records:
-                business_system = record.get('business_system', '')
-                vpc_name = record.get('vpc_name', '默认VPC')
-                
-                if '思特奇' in business_system:
-                    # 思特奇：使用全局计数器（不初始化，一直递增）
-                    self.sitech_global_counter += 1
-                    rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
-                    self.log_message(f"✅ 思特奇记录生成规则名称: {rule_name} (全局序号: {self.sitech_global_counter})")
-                else:
-                    # 苏研：使用VPC计数器（每个VPC独立计数，持续递增）
-                    clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
-                    if clean_vpc_name not in self.vpc_counters:
-                        self.vpc_counters[clean_vpc_name] = 0
-                    self.vpc_counters[clean_vpc_name] += 1
-                    
-                    rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-                    self.log_message(f"✅ 苏研记录生成规则名称: {rule_name} (VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
-                
-                record['name'] = rule_name
-            
-        except Exception as e:
-            self.log_message(f"❌ 统一生成规则名称时出错: {e}")
-# 出错时给所有记录设置默认名称
-            for record in records:
-                if not record.get('name', '').strip():
-                    record['name'] = f"{datetime.now().strftime('%y%m%d')}-wz-pl-1"
-    
-    def generate_rule_name(self, record: Dict) -> str:
-        """生成规则名称
-        
-        苏研逻辑：20260412-wz-pl-1 (时间-wz-pl-根据VPC名称叠加)
-        思特奇逻辑：20260412-wz-pl-1 (时间-wz-pl-全局计数器)
+        for record in records:
+            if not record.get('name', '').strip():
+                record['name'] = ''
+
+    def generate_final_rule_names(self, records: List[Dict]) -> List[Dict]:
+        """在最终输出阶段批量生成规则名称
+
+        苏研逻辑：按照VPC名称进行递增
+        思特奇逻辑：全局递增，不随VPC名称变更而变更
         """
-        try:
-            from datetime import datetime
-            import re
-            
-            now = datetime.now()
-            time_str = now.strftime("%Y%m%d")
-            
+        from datetime import datetime
+        import re
+
+        time_str = datetime.now().strftime("%Y%m%d")
+
+        self.sitech_global_counter = 0
+        self.vpc_counters = {}
+
+        for record in records:
             business_system = record.get('business_system', '')
             vpc_name = record.get('vpc_name', '默认VPC')
-            clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
-            
+
             if '思特奇' in business_system:
                 self.sitech_global_counter += 1
-                rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
-            elif clean_vpc_name not in self.vpc_counters:
-                self.vpc_counters[clean_vpc_name] = 0
-                self.vpc_counters[clean_vpc_name] += 1
-                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+                record['name'] = f"{time_str}-wz-pl-{self.sitech_global_counter}"
             else:
+                clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
+                if clean_vpc_name not in self.vpc_counters:
+                    self.vpc_counters[clean_vpc_name] = 0
                 self.vpc_counters[clean_vpc_name] += 1
-                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-            
-            return rule_name
-        except Exception as e:
-            self.log_message(f"ERROR generating rule name: {e}")
-            return f"{datetime.now().strftime('%y%m%d')}-wz-pl-1"
-            
-            # 根据业务系统类型使用不同的计数逻辑
-            if '思特奇' in business_system:
-                # 思特奇：使用全局计数器（不初始化，一直递增）
-                self.sitech_global_counter += 1
-                
-                # 生成规则名称
-                rule_name = f"{time_str}-wz-pl-{self.sitech_global_counter}"
-                self.log_message(f"生成规则名称: {rule_name} (思特奇全局序号: {self.sitech_global_counter})")
-            elif clean_vpc_name not in self.vpc_counters:
-                # 苏研：使用VPC计数器（每个VPC独立计数，持续递增）
-                self.vpc_counters[clean_vpc_name] = 0
-                self.vpc_counters[clean_vpc_name] += 1
-                
-                # 生成规则名称
-                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-                self.log_message(f"生成规则名称: {rule_name} (苏研VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
-            else:
-                # 苏研：VPC已存在，直接递增
-                self.vpc_counters[clean_vpc_name] += 1
-                rule_name = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-                self.log_message(f"生成规则名称: {rule_name} (苏研VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
-            
-            return rule_name
-        except Exception as e:
-            self.log_message(f"❌ 生成规则名称时出错: {e}")
-            return f"{datetime.now().strftime('%y%m%d')}-wz-pl-1"
+                record['name'] = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+
+        return records
+
+    def generate_rule_name(self, record: Dict) -> str:
+        """生成规则名称（占位，实际名称在最终输出阶段由 generate_final_rule_names 生成）"""
+        return ''
     
     def load_vpc_mapping(self, mapping_file: str = "网段与名称映射表.xlsx"):
         """加载VPC映射表"""
@@ -2185,7 +2043,7 @@ class PolicyProcessor:
                     continue
                 
                 # 处理多个IP地址的情况，支持逗号、顿号、换行符等分隔符
-                ip_str = ip_addr.replace('\n', ',').replace('、', ',').replace('，', ',')
+                ip_str = ip_addr.replace('\n', ',').replace('、', ',').replace('，', ',').replace(';', ',')
                 ip_list = [ip.strip() for ip in ip_str.split(',') if ip.strip()]
                 
                 for ip in ip_list:
@@ -2347,6 +2205,9 @@ class PolicyProcessor:
         """从IP地址或范围中提取候选IP地址"""
         try:
             candidates = []
+
+            # 标准化分隔符
+            ip_addr_or_range = ip_addr_or_range.replace(';', ',')
             
             # 如果是逗号分隔的多个IP范围，分别处理每个范围
             if ',' in ip_addr_or_range:
@@ -3107,23 +2968,45 @@ class PolicyProcessorGUI:
         try:
             self.log_message(f"🔄 开始写入模板: {template_file}")
             self.log_message(f"📊 要写入的记录数: {len(records)}")
-            
+
             if not records:
                 self.log_message("⚠️ 没有记录可写入")
                 return
-            
+
+            # 去重：按(src_addr, dst_addr, dst_port, protocol)去重
+            seen = set()
+            deduped_records = []
+            for record in records:
+                key = (
+                    record.get('src_addr', ''),
+                    record.get('dst_addr', ''),
+                    record.get('dst_port', ''),
+                    record.get('protocol', ''),
+                    record.get('vpc_name', ''),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    deduped_records.append(record)
+
+            if len(deduped_records) < len(records):
+                self.log_message(f"✅ 去重完成: {len(records)} -> {len(deduped_records)} 条记录")
+
+            # 最终阶段：批量生成规则名称
+            deduped_records = self.processor.generate_final_rule_names(deduped_records)
+            self.log_message(f"✅ 已生成 {len(deduped_records)} 条记录的名称")
+
             # 显示前几条记录的信息
-            for i, record in enumerate(records[:3]):
-                self.log_message(f"🔍 记录{i+1}: biz_system={record.get('business_system', '')}, src_addr={record.get('src_addr', '')}, dst_addr={record.get('dst_addr', '')}")
-            
+            for i, record in enumerate(deduped_records[:3]):
+                self.log_message(f"🔍 记录{i+1}: biz_system={record.get('business_system', '')}, name={record.get('name', '')}, src={record.get('src_addr', '')}, dst={record.get('dst_addr', '')}")
+
             # 按VPC拆分和分组记录
             self.log_message("🔄 开始按VPC拆分和分组记录...")
-            grouped_records = self.group_records_by_vpc(records)
+            grouped_records = self.group_records_by_vpc(deduped_records)
             self.log_message(f"✅ 按VPC分组完成，共 {len(grouped_records)} 个VPC组")
-            
+
             # All templates are now XLSX, use XLSX method directly
             self.write_to_xlsx_template(template_file, grouped_records)
-                
+
         except Exception as e:
             self.log_message(f"❌ 写入数据到模板时出错: {e}")
             import traceback
@@ -3181,47 +3064,18 @@ class PolicyProcessorGUI:
                     final_records.extend(dst_records)
                     
                 else:
-                    # 无标黄：保持原记录
-                    self.log_message(f"🔄 无标黄，保持原记录")
-                    final_records.append(record_group[0].copy())
-            
-            # 为拆分后的记录生成唯一的规则名称
-            try:
-                from datetime import datetime
-                time_str = datetime.now().strftime("%Y%m%d")
-                import re
-                
-                for record in final_records:
-                    vpc_name = record.get('vpc_name', '默认VPC')
-                    business_system = record.get('business_system', '')
-                    clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
-                    
-                    # 思特奇：始终重新生成全局唯一序号
-                    if '思特奇' in business_system:
-                        self.sitech_global_counter += 1
-                        record['name'] = f"{time_str}-wz-pl-{self.sitech_global_counter}"
-                        self.log_message(f"✅ 思特奇拆分记录生成规则名称: {record['name']} (全局序号: {self.sitech_global_counter})")
-                    else:
-                        # 苏研：如果没有名称或VPC变化了才重新生成
-                        existing_name = record.get('name', '').strip()
-                        if existing_name:
-                            self.log_message(f"✅ 保留已有规则名称: {existing_name} (VPC: {vpc_name})")
-                            continue
-                        if clean_vpc_name not in self.vpc_counters:
-                            self.vpc_counters[clean_vpc_name] = 0
-                        self.vpc_counters[clean_vpc_name] += 1
-                        record['name'] = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
-                        self.log_message(f"✅ 苏研拆分记录生成规则名称: {record['name']} (VPC: {clean_vpc_name}, 序号: {self.vpc_counters[clean_vpc_name]})")
-            except Exception as e:
-                self.log_message(f"⚠️ 重新生成规则名称时出错: {e}")
+                    # 无标黄：保持组内所有记录（含ICMP拆分产生的额外记录）
+                    self.log_message(f"🔄 无标黄，保持所有原记录 (组内{len(record_group)}条)")
+                    for rec in record_group:
+                        final_records.append(rec.copy())
             
             self.log_message(f"✅ 按VPC拆分完成，原记录数: {len(records)}, 拆分后记录数: {len(final_records)}")
-            
+
             # 显示拆分后的记录信息
             for i, record in enumerate(final_records[:10]):
                 split_reason = record.get('split_reason', '原记录')
                 self.log_message(f"🔍 拆分后记录{i+1}: VPC={record.get('vpc_name', '')}, src={record.get('src_addr', '')}, dst={record.get('dst_addr', '')}, 原因={split_reason}")
-            
+
             return final_records
             
         except Exception as e:

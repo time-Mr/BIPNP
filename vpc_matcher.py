@@ -14,10 +14,6 @@ def log(msg):
     print(msg)
 
 
-def log(msg):
-    print(msg)
-
-
 class VPCMatcher:
     """VPC匹配器"""
 
@@ -84,7 +80,7 @@ class VPCMatcher:
         if not self.vpc_mapping:
             return '默认业务系统', '默认VPC'
 
-        ip_str = str(ip_addr).replace('\n', ',').replace('、', ',').replace('，', ',').replace(' ', ',')
+        ip_str = str(ip_addr).replace('\n', ',').replace('、', ',').replace('，', ',').replace(';', ',').replace(' ', ',')
         ips = [ip.strip() for ip in ip_str.split(',') if ip.strip()]
 
         for ip in ips:
@@ -126,7 +122,7 @@ class VPCMatcher:
         if not ip_addr:
             return ''
 
-        ips = [ip.strip() for ip in ip_addr.replace('\n', ',').split(',') if ip.strip()]
+        ips = [ip.strip() for ip in ip_addr.replace('\n', ',').replace(';', ',').split(',') if ip.strip()]
 
         for ip in ips:
             if '/' in ip:

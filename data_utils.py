@@ -35,7 +35,7 @@ def normalize_ip_addresses(ip_text: str) -> str:
     if not ip_text or ip_text.lower() in ['any', '不限', '-']:
         return ''
 
-    ip_text = ip_text.replace('\n', ',').replace('、', ',').replace('，', ',')
+    ip_text = ip_text.replace('\n', ',').replace('、', ',').replace('，', ',').replace(';', ',')
     ips = [ip.strip() for ip in ip_text.split(',') if ip.strip()]
 
     valid_ips = []
@@ -122,8 +122,13 @@ def normalize_protocol(protocol_text: str) -> str:
     return PROTOCOL_MAPPING.get(protocol_text.strip().lower(), protocol_text.upper())
 
 
-def merge_ips_to_networks(ip_list: List[str]) -> List[str]:
-    """将IP地址列表合并为最优的子网"""
+def merge_ips_to_networks(ip_list: List[str], coverage_threshold: float = 0.75) -> List[str]:
+    """将IP地址列表合并为最优的子网
+
+    Args:
+        ip_list: IP地址列表
+        coverage_threshold: 子网覆盖阈值，子网中实际命中的IP比例超过此值才合并(默认75%)
+    """
     if not ip_list:
         return []
 
@@ -141,10 +146,11 @@ def merge_ips_to_networks(ip_list: List[str]) -> List[str]:
     if not single_ips:
         return cidr_networks
 
-    ip_ints = [int(ipaddress.IPv4Address(ip)) for ip in single_ips]
+    ip_ints = sorted(set(int(ipaddress.IPv4Address(ip)) for ip in single_ips))
+    ip_set = set(ip_ints)
     merged_networks = []
-    i = 0
 
+    i = 0
     while i < len(ip_ints):
         start_ip = ip_ints[i]
         max_end = start_ip
@@ -154,7 +160,14 @@ def merge_ips_to_networks(ip_list: List[str]) -> List[str]:
             max_end = ip_ints[j]
             j += 1
 
-        network = _find_best_network(start_ip, max_end)
+        range_size = max_end - start_ip + 1
+
+        if range_size == 1:
+            merged_networks.append(str(ipaddress.IPv4Address(start_ip)))
+            i = j
+            continue
+
+        network = _find_best_network_with_coverage(start_ip, max_end, ip_set, coverage_threshold)
         if network:
             merged_networks.append(network)
         else:
@@ -166,8 +179,47 @@ def merge_ips_to_networks(ip_list: List[str]) -> List[str]:
     return cidr_networks + merged_networks
 
 
+def _find_best_network_with_coverage(start_int: int, end_int: int, ip_set: set,
+                                       coverage_threshold: float = 0.75) -> Optional[str]:
+    """找到包含指定IP范围的最佳子网，确保不会过度覆盖"""
+    try:
+        start_ip = ipaddress.IPv4Address(start_int)
+        end_ip = ipaddress.IPv4Address(end_int)
+        range_size = end_int - start_int + 1
+
+        if range_size == 1:
+            return str(start_ip)
+
+        for prefix_len in range(32, 23, -1):
+            try:
+                network = ipaddress.IPv4Network(f"{start_ip}/{prefix_len}", strict=False)
+                if not (network.network_address <= start_ip <= network.broadcast_address and
+                        network.network_address <= end_ip <= network.broadcast_address):
+                    continue
+
+                network_size = network.num_addresses
+                if network_size > range_size * 3:
+                    continue
+
+                network_start = int(network.network_address)
+                network_end = int(network.broadcast_address)
+                hit_count = sum(1 for ip_int in ip_set
+                               if network_start <= ip_int <= network_end)
+                network_ip_count = network_end - network_start + 1
+                hit_ratio = hit_count / network_ip_count
+
+                if hit_ratio >= coverage_threshold:
+                    return str(network)
+            except:
+                continue
+
+        return None
+    except:
+        return None
+
+
 def _find_best_network(start_int: int, end_int: int) -> Optional[str]:
-    """找到包含指定IP范围的最佳子网"""
+    """找到包含指定IP范围的最佳子网(兼容旧接口)"""
     try:
         start_ip = ipaddress.IPv4Address(start_int)
         end_ip = ipaddress.IPv4Address(end_int)

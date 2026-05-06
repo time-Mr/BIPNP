@@ -14,7 +14,8 @@ from datetime import datetime
 from header_detector import HeaderDetector
 from vpc_matcher import VPCMatcher
 from data_utils import (
-    normalize_ip_addresses, parse_port_range, normalize_protocol, DEFAULT_VALUES, PROTOCOL_MAPPING
+    normalize_ip_addresses, parse_port_range, normalize_protocol,
+    merge_ips_to_networks, DEFAULT_VALUES, PROTOCOL_MAPPING
 )
 
 
@@ -54,7 +55,7 @@ class SmartPolicyProcessor:
             for col in range(1, sheet.max_column + 1):
                 cell = sheet.cell(row=row, column=col)
                 try:
-                    if (hasattr(cell.fill, 'start_color') and 
+                    if (hasattr(cell.fill, 'start_color') and
                         cell.fill.start_color.index == 'FFFFFF00'):
                         highlighted.append((row, col))
                 except:
@@ -137,7 +138,7 @@ class SmartPolicyProcessor:
         return {'思特奇': self.vpc_matcher.vpc_mapping}
 
     def generate_rule_name(self, record: Dict, vpc_name: str, index: int, business_system: str = '') -> str:
-        """生成规则名称"""
+        """生成规则名称(旧接口，保持兼容)"""
         time_str = datetime.now().strftime("%Y%m%d")
 
         if '思特奇' in business_system:
@@ -150,31 +151,45 @@ class SmartPolicyProcessor:
             self.vpc_counters[clean_vpc_name] += 1
             return f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
 
-    def build_record(self, row_data: Dict, business_system: str, vpc_name: str, rule_name: str) -> Dict:
-        """构建记录"""
+    def generate_rule_names_batch(self, records: List[Dict]) -> List[Dict]:
+        """批量生成规则名称 - 在最终输出前调用
+
+        苏研逻辑：按照VPC名称进行递增，每个VPC独立计数
+        思特奇逻辑：全局递增，不随VPC名称变更而变更
+        """
+        time_str = datetime.now().strftime("%Y%m%d")
+        self.sitech_global_counter = 0
+        self.vpc_counters = {}
+
+        for record in records:
+            business_system = record.get('business_system', '')
+            vpc_name = record.get('vpc_name', '默认VPC')
+
+            if '思特奇' in business_system:
+                self.sitech_global_counter += 1
+                record['name'] = f"{time_str}-wz-pl-{self.sitech_global_counter}"
+            else:
+                clean_vpc_name = re.sub(r'[^a-zA-Z0-9]', '', vpc_name)
+                if clean_vpc_name not in self.vpc_counters:
+                    self.vpc_counters[clean_vpc_name] = 0
+                self.vpc_counters[clean_vpc_name] += 1
+                record['name'] = f"{time_str}-wz-pl-{self.vpc_counters[clean_vpc_name]}"
+
+        return records
+
+    def build_records(self, row_data: Dict, business_system: str, vpc_name: str) -> List[Dict]:
+        """构建记录列表 - 自动处理ICMP/TCP混合端口拆分
+
+        当端口字段同时包含ICMP和TCP端口时（如 "22,ICMP,3306,1521,1525"），
+        拆分为两条记录：
+        1. TCP记录: 端口 "22,3306,1521,1525"
+        2. ICMP记录: 无端口
+        """
         firewall_name = ''
         if '思特奇' in business_system or 'sitech' in business_system.lower():
             firewall_name = self.get_firewall_name(row_data.get('src_addr', ''))
             if not firewall_name:
                 firewall_name = self.get_firewall_name(row_data.get('dst_addr', ''))
-
-        protocol = row_data.get('protocol', 'TCP').upper()
-        raw_src_port = str(row_data.get('src_port', '1:65535'))
-        raw_dst_port = str(row_data.get('dst_port', '1:65535'))
-
-        src_port_icmp = 'ICMP' in raw_src_port.upper()
-        dst_port_icmp = 'ICMP' in raw_dst_port.upper()
-
-        if protocol != 'ICMP' and (src_port_icmp or dst_port_icmp):
-            protocol = 'ICMP'
-            print(f"✅ 从端口字段检测到ICMP协议")
-
-        if protocol == 'ICMP':
-            src_port = ''
-            dst_port = ''
-        else:
-            src_port = parse_port_range(raw_src_port)
-            dst_port = parse_port_range(raw_dst_port)
 
         action_value = row_data.get('action', 'ALLOW')
         if '思特奇' in business_system:
@@ -184,22 +199,145 @@ class SmartPolicyProcessor:
         src_nat = row_data.get('src_nat', '').strip()
         dst_nat = row_data.get('dst_nat', '').strip()
 
+        # 处理承载网
         if network_type == '承载网':
             if src_nat and not dst_nat:
                 row_data['src_addr'] = src_nat
             elif dst_nat and not src_nat:
                 row_data['dst_addr'] = dst_nat
 
-        return {
-            'name': rule_name,
+        raw_dst_port = str(row_data.get('dst_port', '1:65535'))
+        raw_src_port = str(row_data.get('src_port', '1:65535'))
+
+        # 检查端口字段是否包含ICMP
+        dst_has_icmp = 'ICMP' in raw_dst_port.upper()
+        src_has_icmp = 'ICMP' in raw_src_port.upper()
+        has_mixed_icmp = dst_has_icmp or src_has_icmp
+
+        # 提取纯TCP/UDP端口（去除ICMP）
+        def extract_non_icmp_ports(port_str: str) -> str:
+            if not port_str:
+                return '1:65535'
+            ports = [p.strip() for p in re.split(r'[,，;、\n]', port_str) if p.strip()]
+            non_icmp = [p for p in ports if p.upper() != 'ICMP']
+            return ','.join(non_icmp) if non_icmp else '1:65535'
+
+        def extract_icmp_ports(port_str: str) -> bool:
+            if not port_str:
+                return False
+            ports = [p.strip() for p in re.split(r'[,，;、\n]', port_str) if p.strip()]
+            return 'ICMP' in [p.upper() for p in ports]
+
+        results = []
+
+        # 目标端口包含ICMP的情况
+        if dst_has_icmp:
+            icmp_exists = extract_icmp_ports(raw_dst_port)
+            tcp_ports = extract_non_icmp_ports(raw_dst_port)
+
+            # 创建TCP记录
+            if tcp_ports and tcp_ports != '1:65535':
+                tcp_record = {
+                    'name': '',
+                    'vpc_name': vpc_name,
+                    'business_system': business_system,
+                    'description': row_data.get('remark', row_data.get('app_protocol', '')),
+                    'remark': row_data.get('remark', ''),
+                    'src_addr': row_data.get('src_addr', ''),
+                    'dst_addr': row_data.get('dst_addr', ''),
+                    'src_port': parse_port_range(raw_src_port),
+                    'dst_port': parse_port_range(tcp_ports),
+                    'protocol': row_data.get('protocol', 'TCP').upper() or 'TCP',
+                    'action': action_value,
+                    'ip_version': row_data.get('ip_version', 'V4'),
+                    'network_type': row_data.get('network_type', ''),
+                    'src_nat': row_data.get('src_nat', ''),
+                    'dst_nat': row_data.get('dst_nat', ''),
+                    'firewall_name': firewall_name,
+                }
+                results.append(tcp_record)
+
+            # 创建ICMP记录
+            if icmp_exists:
+                icmp_record = {
+                    'name': '',
+                    'vpc_name': vpc_name,
+                    'business_system': business_system,
+                    'description': row_data.get('remark', row_data.get('app_protocol', '')),
+                    'remark': row_data.get('remark', ''),
+                    'src_addr': row_data.get('src_addr', ''),
+                    'dst_addr': row_data.get('dst_addr', ''),
+                    'src_port': '',
+                    'dst_port': '',
+                    'protocol': 'ICMP',
+                    'action': action_value,
+                    'ip_version': row_data.get('ip_version', 'V4'),
+                    'network_type': row_data.get('network_type', ''),
+                    'src_nat': row_data.get('src_nat', ''),
+                    'dst_nat': row_data.get('dst_nat', ''),
+                    'firewall_name': firewall_name,
+                }
+                results.append(icmp_record)
+
+            return results
+
+        # 源端口包含ICMP的情况
+        if src_has_icmp:
+            icmp_record = {
+                'name': '',
+                'vpc_name': vpc_name,
+                'business_system': business_system,
+                'description': row_data.get('remark', row_data.get('app_protocol', '')),
+                'remark': row_data.get('remark', ''),
+                'src_addr': row_data.get('src_addr', ''),
+                'dst_addr': row_data.get('dst_addr', ''),
+                'src_port': '',
+                'dst_port': '',
+                'protocol': 'ICMP',
+                'action': action_value,
+                'ip_version': row_data.get('ip_version', 'V4'),
+                'network_type': row_data.get('network_type', ''),
+                'src_nat': row_data.get('src_nat', ''),
+                'dst_nat': row_data.get('dst_nat', ''),
+                'firewall_name': firewall_name,
+            }
+            results.append(icmp_record)
+            return results
+
+        # 无ICMP的情况 - 协议已经是ICMP
+        protocol = row_data.get('protocol', 'TCP').upper()
+        if protocol == 'ICMP':
+            results.append({
+                'name': '',
+                'vpc_name': vpc_name,
+                'business_system': business_system,
+                'description': row_data.get('remark', row_data.get('app_protocol', '')),
+                'remark': row_data.get('remark', ''),
+                'src_addr': row_data.get('src_addr', ''),
+                'dst_addr': row_data.get('dst_addr', ''),
+                'src_port': '',
+                'dst_port': '',
+                'protocol': 'ICMP',
+                'action': action_value,
+                'ip_version': row_data.get('ip_version', 'V4'),
+                'network_type': row_data.get('network_type', ''),
+                'src_nat': row_data.get('src_nat', ''),
+                'dst_nat': row_data.get('dst_nat', ''),
+                'firewall_name': firewall_name,
+            })
+            return results
+
+        # 常规TCP/UDP记录
+        results.append({
+            'name': '',
             'vpc_name': vpc_name,
             'business_system': business_system,
             'description': row_data.get('remark', row_data.get('app_protocol', '')),
             'remark': row_data.get('remark', ''),
             'src_addr': row_data.get('src_addr', ''),
             'dst_addr': row_data.get('dst_addr', ''),
-            'src_port': src_port,
-            'dst_port': dst_port,
+            'src_port': parse_port_range(raw_src_port),
+            'dst_port': parse_port_range(raw_dst_port),
             'protocol': protocol,
             'action': action_value,
             'ip_version': row_data.get('ip_version', 'V4'),
@@ -207,6 +345,19 @@ class SmartPolicyProcessor:
             'src_nat': row_data.get('src_nat', ''),
             'dst_nat': row_data.get('dst_nat', ''),
             'firewall_name': firewall_name,
+        })
+        return results
+
+    def build_record(self, row_data: Dict, business_system: str, vpc_name: str, rule_name: str) -> Dict:
+        """构建单条记录(保持旧接口兼容)"""
+        records = self.build_records(row_data, business_system, vpc_name)
+        if records:
+            records[0]['name'] = rule_name
+            return records[0]
+        return {
+            'name': rule_name,
+            'vpc_name': vpc_name,
+            'business_system': business_system,
         }
 
     def process_file(self, file_path: str) -> Dict[str, List[Dict]]:
@@ -244,26 +395,21 @@ class SmartPolicyProcessor:
                             highlighted_ip_fields.append(field_name)
 
                 if highlighted_ip_fields:
-                    if len(highlighted_ip_fields) == 2 and 'src_addr' in highlighted_ip_fields and 'dst_addr' in highlighted_ip_fields:
-                        for ip_field in ['src_addr', 'dst_addr']:
-                            business_system, vpc_name = self.match_ip_to_vpc(row_data.get(ip_field, ''))
-                            rule_name = self.generate_rule_name(row_data, vpc_name, len(processed_records) + 1, business_system)
-                            record = self.build_record(row_data, business_system, vpc_name, rule_name)
-                            record['highlighted_side'] = ip_field
-                            processed_records.append(record)
-                    else:
-                        for ip_field in highlighted_ip_fields:
-                            business_system, vpc_name = self.match_ip_to_vpc(row_data.get(ip_field, ''))
-                            rule_name = self.generate_rule_name(row_data, vpc_name, len(processed_records) + 1, business_system)
-                            record = self.build_record(row_data, business_system, vpc_name, rule_name)
-                            processed_records.append(record)
+                    for ip_field in highlighted_ip_fields:
+                        business_system, vpc_name = self.match_ip_to_vpc(row_data.get(ip_field, ''))
+                        records = self.build_records(row_data, business_system, vpc_name)
+                        for rec in records:
+                            rec['highlighted_side'] = ip_field
+                        processed_records.extend(records)
                 else:
                     business_system, vpc_name = self.match_ip_to_vpc(row_data.get('src_addr', ''))
                     if vpc_name == '默认VPC':
                         business_system, vpc_name = self.match_ip_to_vpc(row_data.get('dst_addr', ''))
-                    rule_name = self.generate_rule_name(row_data, vpc_name, len(processed_records) + 1, business_system)
-                    record = self.build_record(row_data, business_system, vpc_name, rule_name)
-                    processed_records.append(record)
+                    records = self.build_records(row_data, business_system, vpc_name)
+                    processed_records.extend(records)
+
+            # 批量生成规则名称（在最终输出阶段）
+            processed_records = self.generate_rule_names_batch(processed_records)
 
             grouped_records = {}
             for record in processed_records:
@@ -285,7 +431,6 @@ class SmartPolicyProcessor:
             return []
 
         aggregated = {}
-
         for record in records:
             key = (record.get('vpc_name', ''), record.get('description', ''), record.get('protocol', ''))
             if key not in aggregated:
@@ -322,18 +467,16 @@ class SmartPolicyProcessor:
                 agg['dst_ports'].add(dst_port)
 
         results = []
-        for i, (key, agg) in enumerate(aggregated.items(), 1):
-            time_str = datetime.now().strftime("%Y%m%d")
-            vpc_name = agg['vpc_name']
-            clean_vpc = ''.join(c for c in vpc_name if c.isalnum())
-            rule_name = f"{time_str}-wz-pl-{i}-{clean_vpc[:8]}"
+        for key, agg in aggregated.items():
+            src_ips_merged = merge_ips_to_networks(sorted(agg['src_ips']))
+            dst_ips_merged = merge_ips_to_networks(sorted(agg['dst_ips']))
 
             result = {
-                'name': rule_name,
+                'name': '',
                 'vpc_name': agg['vpc_name'],
                 'description': agg['description'],
-                'src_addr': ','.join(sorted(agg['src_ips'])),
-                'dst_addr': ','.join(sorted(agg['dst_ips'])),
+                'src_addr': ','.join(src_ips_merged),
+                'dst_addr': ','.join(dst_ips_merged),
                 'src_port': ':'.join(sorted(agg['src_ports'])) if agg['src_ports'] else '1:65535',
                 'dst_port': ':'.join(sorted(agg['dst_ports'])) if agg['dst_ports'] else '1:65535',
                 'protocol': agg['protocol'],
@@ -342,6 +485,9 @@ class SmartPolicyProcessor:
                 'business_system': agg['business_system'],
             }
             results.append(result)
+
+        # 批量生成规则名称
+        results = self.generate_rule_names_batch(results)
 
         print(f"[OK] Aggregated {len(records)} records to {len(results)} records")
         return results
@@ -449,7 +595,7 @@ class SmartPolicyProcessor:
             if template_path:
                 full_template_path = os.path.join(self.project_root, template_path)
                 if os.path.exists(full_template_path):
-                    self.write_to_template(records, full_template_path, output_dir)
+                    self.write_to_template(aggregated_records, full_template_path, output_dir)
                 else:
                     print(f"⚠️ 模板文件不存在: {full_template_path}")
 
