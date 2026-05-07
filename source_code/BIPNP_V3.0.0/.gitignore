@@ -1,0 +1,59 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual Environment
+.venv/
+venv/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project specific
+ 20260413_002819.xlsx
+*.xlsx
+*.xls
+*.docx
+*.doc
+
+# Temporary files
+*.tmp
+*.temp
+*.log
+
+# Package files
+packaged_release/
+dist/
+build/
+
+# Allow versioned release directories
+!packaged_release/BIPNP_V*/
+!source_code/BIPNP_V*/

@@ -977,42 +977,37 @@ class PolicyProcessor:
                 # 检查protocol字段映射的列和相邻列
                 protocol_col = self.current_col_indices.get('protocol', 8)  # 默认第8列
                 app_protocol_col = self.current_col_indices.get('app_protocol', 9)  # 默认第9列
-                
+
+                # 有效协议值列表
+                valid_protocols = {'tcp', 'udp', 'icmp'}
+
                 # 检查protocol列和app_protocol列的数据
                 protocol_value = self.current_sheet.cell(row=current_row, column=protocol_col).value
                 app_protocol_value = self.current_sheet.cell(row=current_row, column=app_protocol_col).value
-                
+
                 if protocol_value or app_protocol_value:
                     protocol_str = str(protocol_value).strip() if protocol_value else ''
                     app_protocol_str = str(app_protocol_value).strip() if app_protocol_value else ''
-                    
+
                     self.log_message(f"🔍 协议数据: protocol列={repr(protocol_str)}, app_protocol列={repr(app_protocol_str)}")
-                    
+
                     # 协议合并逻辑
-                    if app_protocol_str.lower() == 'udp':
-                        # 如果app_protocol列是UDP，使用UDP
-                        record['protocol'] = 'UDP'
-                        self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
-                    elif protocol_str.lower() in ['tcp', 'udp']:
-                        # 如果protocol列是TCP或UDP，直接使用
+                    if protocol_str.lower() in valid_protocols:
                         record['protocol'] = protocol_str.upper()
                         self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
-                    elif protocol_str.lower() in ['必填']:
-                        # 如果protocol列是必填，默认TCP
-                        record['protocol'] = 'TCP'
-                        self.log_message(f"✅ protocol列为必填，默认TCP")
-                    elif protocol_str and '.' in protocol_str and not protocol_str.lower() in ['tcp', 'udp']:
-                        # 如果protocol列是IP地址或其他无效值，默认TCP
-                        record['protocol'] = 'TCP'
-                        self.log_message(f"✅ protocol列是无效值，默认TCP")
-                    elif protocol_str:
-                        # 其他情况，使用protocol列的值
-                        record['protocol'] = protocol_str.upper()
-                        self.log_message(f"✅ 使用protocol列协议: {protocol_str}")
-                    elif app_protocol_str:
-                        # 最后尝试app_protocol列
+                    elif app_protocol_str.lower() in valid_protocols:
                         record['protocol'] = app_protocol_str.upper()
                         self.log_message(f"✅ 使用app_protocol列协议: {app_protocol_str}")
+                    elif protocol_str.lower() in ['必填']:
+                        record['protocol'] = 'TCP'
+                        self.log_message(f"✅ protocol列为必填，默认TCP")
+                    elif protocol_str and '.' in protocol_str:
+                        record['protocol'] = 'TCP'
+                        self.log_message(f"✅ protocol列是IP地址，默认TCP")
+                    else:
+                        # 无法识别时默认TCP
+                        record['protocol'] = 'TCP'
+                        self.log_message(f"✅ 无法识别协议 '{protocol_str}'，默认TCP")
             
             # 特殊处理：检查目的地址映射IP列（哈池文件的特殊情况）
             if not record.get('dst_addr') or not record.get('dst_addr').strip():
@@ -1208,7 +1203,7 @@ class PolicyProcessor:
 
             def split_port_field(port_str):
                 if not port_str:
-                    return []
+                    return [], []
                 parts = [p.strip() for p in re.split(r'[,，;、\n]', port_str) if p.strip()]
                 icmp_parts = [p for p in parts if p.upper() == 'ICMP']
                 other_parts = [p for p in parts if p.upper() != 'ICMP']
@@ -1498,23 +1493,27 @@ class PolicyProcessor:
     
     def set_default_values(self, record: Dict) -> Dict:
         try:
-            # 如果协议为空，默认为TCP
-            if not record.get('protocol', '').strip():
+            # 标准化协议：无法识别时默认TCP
+            protocol = record.get('protocol', '').strip().upper()
+            valid_protocols = {'TCP', 'UDP', 'ICMP'}
+            protocol_mapping = {
+                'TCP': 'TCP',
+                'UDP': 'UDP',
+                'ICMP': 'ICMP',
+                'HTTP': 'TCP',
+                'HTTPS': 'TCP',
+                'FTP': 'TCP',
+                'SSH': 'TCP'
+            }
+            if not protocol:
                 record['protocol'] = 'TCP'
             else:
-                # 强制协议大写
-                protocol = record.get('protocol', '').strip().upper()
-                # 标准化协议名称
-                protocol_mapping = {
-                    'TCP': 'TCP',
-                    'UDP': 'UDP', 
-                    'ICMP': 'ICMP',
-                    'HTTP': 'TCP',
-                    'HTTPS': 'TCP',
-                    'FTP': 'TCP',
-                    'SSH': 'TCP'
-                }
-                record['protocol'] = protocol_mapping.get(protocol, protocol)
+                mapped = protocol_mapping.get(protocol)
+                if mapped:
+                    record['protocol'] = mapped
+                else:
+                    record['protocol'] = 'TCP'
+                    self.log_message(f"⚠️ 无法识别协议 '{protocol}'，默认TCP")
             
             # IP subnet merging to reduce output size
 #             src_addr = record.get('src_addr', '').strip()
@@ -2855,7 +2854,11 @@ class PolicyProcessorGUI:
             self.log_message(f"❌ 重置UI状态时出错: {e}")
     
     def write_to_templates(self, result: Dict[str, List[Dict]], source_file_path: str):
-        """将处理结果写入模板文件"""
+        """将处理结果写入模板文件
+        
+        重构逻辑：先对所有记录做VPC拆分/合并处理，再按最终business_system分模板，
+        避免VPC拆分后业务系统归属变更导致记录进错模板
+        """
         try:
             self.log_message(f"🔄 开始写入模板，来源: {source_file_path}")
             
@@ -2867,80 +2870,87 @@ class PolicyProcessorGUI:
             templates = self.config.get('templates', {})
             self.log_message(f"📋 可用模板配置: {list(templates.keys())}")
             
-            # 检查输入结果
-            self.log_message(f"📊 输入结果: {list(result.keys())}")
-            for biz_system, records in result.items():
-                self.log_message(f"  {biz_system}: {len(records)} 条记录")
-            
-            # 为每个模板类型收集所有业务系统的记录
-            template_records = {}
-            
+            # 合并所有业务系统的记录到统一列表
+            all_records = []
             for biz_system, records in result.items():
                 if not records:
-                    self.log_message(f"⚠️ 业务系统 '{biz_system}' 没有记录，跳过")
                     continue
-                
-                self.log_message(f"🔍 业务系统 '{biz_system}' 有 {len(records)} 条记录")
-                
-                # 确定业务系统对应的模板
-                template_path = None
-                template_type = None
-                
-                for system_name, template_file in templates.items():
-                    match = system_name in biz_system or biz_system in system_name
-                    self.log_message(f"   测试匹配: '{system_name}' vs '{biz_system}' -> {match}")
-                    if match:
-                        # 使用相对于项目根目录的路径
-                        template_path = os.path.join(self.project_root, template_file)
-                        template_type = system_name
-                        self.log_message(f"   ✅ 找到模板: {template_path}")
-                        break
-                else:
-                    # 如果没有匹配到，尝试使用默认模板
-                    self.log_message(f"   ⚠️ 业务系统 '{biz_system}' 没有匹配到任何模板")
-                    # 可以尝试使用默认的苏研模板
-                    if '苏研' in templates:
-                        template_path = os.path.join(self.project_root, templates['苏研'])
-                        template_type = '苏研'
-                        self.log_message(f"   🔄 使用默认苏研模板: {template_path}")
-                    else:
-                        self.log_message(f"   ❌ 没有可用的默认模板")
-                        continue
-                
-                if not template_path:
-                    self.log_message(f"⚠️ 未找到业务系统 '{biz_system}' 对应的模板，跳过")
-                    continue
-                
-                if not os.path.exists(template_path):
-                    self.log_message(f"⚠️ 模板文件不存在: {template_path}")
-                    continue
-                
-                # 按模板类型收集记录
-                if template_type not in template_records:
-                    template_records[template_type] = {
-                        'template_path': template_path,
-                        'records': []
-                    }
-                
-                template_records[template_type]['records'].extend(records)
-                self.log_message(f"📊 模板 '{template_type}' 现在有 {len(template_records[template_type]['records'])} 条记录")
+                self.log_message(f"  {biz_system}: {len(records)} 条记录")
+                all_records.extend(records)
             
-            # 为每个模板类型生成一个输出文件
+            if not all_records:
+                self.log_message("⚠️ 没有记录可写入")
+                return
+            
+            self.log_message(f"📊 合并后总计 {len(all_records)} 条记录")
+            
+            # 统一处理：去重 -> VPC拆分 -> 相似合并 -> 按最终business_system分组
             import datetime
             timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             
-            self.log_message(f"🔄 开始生成 {len(template_records)} 个模板文件")
+            # 去重
+            seen = set()
+            deduped = []
+            for record in all_records:
+                key = (
+                    record.get('src_addr', ''),
+                    record.get('dst_addr', ''),
+                    record.get('dst_port', ''),
+                    record.get('protocol', ''),
+                    record.get('vpc_name', ''),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    deduped.append(record)
+            self.log_message(f"✅ 去重: {len(all_records)} -> {len(deduped)} 条")
             
-            for template_type, template_info in template_records.items():
-                template_path = template_info['template_path']
-                records = template_info['records']
+            # VPC拆分
+            grouped = self.group_records_by_vpc(deduped)
+            self.log_message(f"✅ VPC分组拆分: {len(deduped)} -> {len(grouped)} 条")
+            
+            # 相似合并
+            merged = self.merge_similar_records(grouped)
+            self.log_message(f"✅ 相似记录合并: {len(grouped)} -> {len(merged)} 条")
+            
+            # 生成规则名称
+            merged = self.processor.generate_final_rule_names(merged)
+            self.log_message(f"✅ 生成 {len(merged)} 条记录名称")
+            
+            # 按最终business_system分组
+            biz_groups = {}
+            for record in merged:
+                biz_system = record.get('business_system', '默认业务系统')
+                if biz_system not in biz_groups:
+                    biz_groups[biz_system] = []
+                biz_groups[biz_system].append(record)
+            
+            self.log_message(f"📊 最终业务系统分组: {list(biz_groups.keys())}")
+            for biz_system, recs in biz_groups.items():
+                self.log_message(f"  {biz_system}: {len(recs)} 条记录")
+            
+            # 每个业务系统写入对应模板
+            for biz_system, recs in biz_groups.items():
+                if not recs:
+                    continue
                 
-                self.log_message(f"🔄 生成模板 '{template_type}'，包含 {len(records)} 条记录")
+                # 匹配模板
+                template_path = None
+                for system_name, template_file in templates.items():
+                    if system_name in biz_system or biz_system in system_name:
+                        template_path = os.path.join(self.project_root, template_file)
+                        break
                 
-                # 生成输出文件名
+                if not template_path:
+                    self.log_message(f"⚠️ 业务系统 '{biz_system}' 无匹配模板，跳过 {len(recs)} 条")
+                    continue
+                
+                if not os.path.exists(template_path):
+                    self.log_message(f"⚠️ 模板不存在: {template_path}")
+                    continue
+                
+                # 生成输出文件
                 template_name = os.path.basename(template_path)
                 template_base, template_ext = os.path.splitext(template_name)
-                
                 if '苏研' in template_name:
                     output_file = os.path.join(output_dir, f"苏研模板_{timestamp}{template_ext}")
                 elif '思特奇' in template_name:
@@ -2948,16 +2958,14 @@ class PolicyProcessorGUI:
                 else:
                     output_file = os.path.join(output_dir, f"{template_base}_{timestamp}{template_ext}")
                 
-                # 复制模板到输出目录
                 import shutil
                 shutil.copy2(template_path, output_file)
+                self.log_message(f"📝 写入 {biz_system} 模板: {output_file}")
+                self.write_to_xlsx_template(output_file, recs)
+                self.log_message(f"✅ 已生成: {output_file}")
                 
-                self.log_message(f"📝 调用写入数据到模板: {output_file}")
-                # 写入数据到模板文件
-                self.write_data_to_template(output_file, records)
-                
-                self.log_message(f"✅ 已生成输出文件: {output_file}")
-                
+            self.log_message(f"🎉 模板生成完成")
+            
         except Exception as e:
             self.log_message(f"❌ 写入模板文件时出错: {e}")
             import traceback
@@ -3003,6 +3011,18 @@ class PolicyProcessorGUI:
             self.log_message("🔄 开始按VPC拆分和分组记录...")
             grouped_records = self.group_records_by_vpc(deduped_records)
             self.log_message(f"✅ 按VPC分组完成，共 {len(grouped_records)} 个VPC组")
+
+            # VPC分组后重新生成规则名称（因为拆分会产生新记录）
+            grouped_records = self.processor.generate_final_rule_names(grouped_records)
+            self.log_message(f"✅ VPC分组后重新生成 {len(grouped_records)} 条记录的名称")
+
+            # 合并相同VPC、描述、协议、目的地址的记录
+            grouped_records = self.merge_similar_records(grouped_records)
+            self.log_message(f"✅ 相似记录合并后 {len(grouped_records)} 条记录")
+
+            # 合并后重新生成规则名称（确保名称不重复）
+            grouped_records = self.processor.generate_final_rule_names(grouped_records)
+            self.log_message(f"✅ 合并后重新生成 {len(grouped_records)} 条记录的名称")
 
             # All templates are now XLSX, use XLSX method directly
             self.write_to_xlsx_template(template_file, grouped_records)
@@ -3323,7 +3343,56 @@ class PolicyProcessorGUI:
         except Exception as e:
             self.log_message(f"❌ 合并记录时出错: {e}")
             return records  # 出错时返回原记录
-    
+
+    def merge_similar_records(self, records: List[Dict]) -> List[Dict]:
+        """合并相同VPC、描述、目的地址、协议的相似记录
+        
+        将 vpc_name + remark + dst_addr + dst_port + protocol 相同的记录合并，
+        合并时合并 src_addr 的IP列表并做CIDR合并
+        """
+        try:
+            if not records:
+                return records
+
+            groups = {}
+            for record in records:
+                key = (
+                    record.get('vpc_name', ''),
+                    record.get('remark', '') or record.get('description', ''),
+                    record.get('dst_addr', ''),
+                    record.get('dst_port', ''),
+                    record.get('protocol', ''),
+                )
+                if key not in groups:
+                    groups[key] = {
+                        'record': record.copy(),
+                        'src_ips': [],
+                    }
+                src_addr = record.get('src_addr', '')
+                if src_addr:
+                    for ip in src_addr.split(','):
+                        ip = ip.strip()
+                        if ip and ip not in groups[key]['src_ips']:
+                            groups[key]['src_ips'].append(ip)
+
+            merged = []
+            for key, group in groups.items():
+                record = group['record']
+                src_ips = group['src_ips']
+                if src_ips:
+                    merged_src = self.processor.normalize_and_merge_ips(','.join(src_ips))
+                    record['src_addr'] = merged_src
+                merged.append(record)
+
+            if len(merged) < len(records):
+                self.log_message(f"✅ 合并相似记录: {len(records)} -> {len(merged)} 条")
+
+            return merged
+
+        except Exception as e:
+            self.log_message(f"❌ 合并相似记录时出错: {e}")
+            return records
+
     def smart_match_vpc(self, ip_addr_or_range: str) -> Tuple[str, str]:
         """智能VPC匹配，支持IP范围和单个IP"""
         try:
