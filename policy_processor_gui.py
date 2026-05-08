@@ -599,15 +599,16 @@ class PolicyProcessor:
                             self.log_message(f"❌ {field_name} 是 None")
                     
                     # 手动读取承载网数据（如果字段映射中没有）
-                    if 'src_nat' not in base_record:
-                        src_nat_col = 3  # 源承载网地址列（第3列）
+                    # nat列是地址列的后一列
+                    if 'src_nat' not in base_record and 'src_addr' in col_indices:
+                        src_nat_col = col_indices['src_addr'] + 1
                         src_nat_value = sheet.cell(row=row, column=src_nat_col).value
                         if src_nat_value:
                             base_record['src_nat'] = str(src_nat_value).strip()
                             self.log_message(f"✅ 手动读取 src_nat: {base_record['src_nat']}")
                     
-                    if 'dst_nat' not in base_record:
-                        dst_nat_col = 6  # 目的承载网地址列（第6列）
+                    if 'dst_nat' not in base_record and 'dst_addr' in col_indices:
+                        dst_nat_col = col_indices['dst_addr'] + 1
                         dst_nat_value = sheet.cell(row=row, column=dst_nat_col).value
                         if dst_nat_value:
                             base_record['dst_nat'] = str(dst_nat_value).strip()
@@ -1112,24 +1113,26 @@ class PolicyProcessor:
                 current_row = getattr(self, 'current_processing_row', 4)
                 if hasattr(self, 'current_sheet'):
                     # 手动检查网络类型
-                    network_type_col = 21  # 网络类型列
+                    network_type_col = self.current_col_indices.get('network_type', 21)
                     network_type_value = self.current_sheet.cell(row=current_row, column=network_type_col).value
                     if network_type_value and str(network_type_value).strip() == '承载网':
                         self.log_message(f"✅ 手动检测到承载网模式: {network_type_value}")
                         record['network_type'] = '承载网'
                         
-                        # 手动读取承载网数据
-                        src_nat_col = 6  # 源承载网地址列
-                        src_nat_value = self.current_sheet.cell(row=current_row, column=src_nat_col).value
-                        if src_nat_value:
-                            record['src_nat'] = str(src_nat_value).strip()
-                            self.log_message(f"✅ 手动读取 src_nat: {record['src_nat']}")
+                        # 手动读取承载网数据（nat列 = 地址列 + 1）
+                        if 'src_addr' in self.current_col_indices:
+                            src_nat_col = self.current_col_indices['src_addr'] + 1
+                            src_nat_value = self.current_sheet.cell(row=current_row, column=src_nat_col).value
+                            if src_nat_value:
+                                record['src_nat'] = str(src_nat_value).strip()
+                                self.log_message(f"✅ 手动读取 src_nat: {record['src_nat']}")
                         
-                        dst_nat_col = 10  # 目的承载网地址列
-                        dst_nat_value = self.current_sheet.cell(row=current_row, column=dst_nat_col).value
-                        if dst_nat_value:
-                            record['dst_nat'] = str(dst_nat_value).strip()
-                            self.log_message(f"✅ 手动读取 dst_nat: {record['dst_nat']}")
+                        if 'dst_addr' in self.current_col_indices:
+                            dst_nat_col = self.current_col_indices['dst_addr'] + 1
+                            dst_nat_value = self.current_sheet.cell(row=current_row, column=dst_nat_col).value
+                            if dst_nat_value:
+                                record['dst_nat'] = str(dst_nat_value).strip()
+                                self.log_message(f"✅ 手动读取 dst_nat: {record['dst_nat']}")
                         
                         record = self.process_carrier_network_mapping(record)
             
@@ -1902,16 +1905,13 @@ class PolicyProcessor:
     def generate_final_rule_names(self, records: List[Dict]) -> List[Dict]:
         """在最终输出阶段批量生成规则名称
 
-        苏研逻辑：按照VPC名称进行递增
-        思特奇逻辑：全局递增，不随VPC名称变更而变更
+        苏研逻辑：按照VPC名称进行递增（程序不关，计数器持续递增）
+        思特奇逻辑：全局递增，不随VPC名称变更而变更（程序不关，计数器持续递增）
         """
         from datetime import datetime
         import re
 
         time_str = datetime.now().strftime("%Y%m%d")
-
-        self.sitech_global_counter = 0
-        self.vpc_counters = {}
 
         for record in records:
             business_system = record.get('business_system', '')
