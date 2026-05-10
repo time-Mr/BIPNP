@@ -3146,7 +3146,7 @@ class PolicyProcessorGUI:
             return {"default": records}
     
     def process_local_end_records(self, record: Dict, local_end: str, local_addr: str, remote_addr: str) -> List[Dict]:
-        """处理本端记录，按本端子网匹配VPC
+        """处理本端记录，按本端子网匹配VPC后按VPC分组
         
         Args:
             record: 原始记录
@@ -3155,36 +3155,40 @@ class PolicyProcessorGUI:
             remote_addr: 对端地址
         """
         try:
-            records = []
-            
-            # 解析本端地址的IP范围
             local_ranges = self.parse_ip_ranges(local_addr)
             self.log_message(f"🔍 本端({local_end})地址范围: {local_ranges}")
-            
-            # 为每个本端IP范围生成一条记录
+
+            # 按VPC分组IP
+            vpc_groups = {}
             for local_range in local_ranges:
-                # 按本端子网匹配VPC
                 business_system, vpc_name = self.match_ip_to_vpc_by_subnet(local_range)
-                self.log_message(f"🔍 本端范围 {local_range} -> VPC: {vpc_name}")
-                
-                # 创建新记录
+                if vpc_name not in vpc_groups:
+                    vpc_groups[vpc_name] = {
+                        'business_system': business_system,
+                        'ips': [],
+                    }
+                vpc_groups[vpc_name]['ips'].append(local_range)
+
+            # 每个VPC组生成一条记录
+            records = []
+            for vpc_name, group in vpc_groups.items():
                 new_record = record.copy()
-                
-                # 设置地址
+                merged_local_ips = ','.join(group['ips'])
+                new_record['business_system'] = group['business_system']
+                new_record['vpc_name'] = vpc_name
+
                 if local_end == 'src_addr':
-                    new_record['src_addr'] = local_range
+                    new_record['src_addr'] = merged_local_ips
                     new_record['dst_addr'] = remote_addr
                 else:
                     new_record['src_addr'] = remote_addr
-                    new_record['dst_addr'] = local_range
-                
-# 设置VPC信息（基于本端匹配）
-                new_record['vpc_name'] = vpc_name
-                new_record['business_system'] = business_system
-                new_record['split_reason'] = f"本端({local_end})VPC记录: {local_range} -> VPC: {vpc_name}"
+                    new_record['dst_addr'] = merged_local_ips
 
-                self.log_message(f"✅ 生成本端VPC记录: VPC={vpc_name}, 本端={local_range}, 对端={remote_addr}")
+                new_record['split_reason'] = f"本端({local_end})VPC记录: {merged_local_ips} -> VPC: {vpc_name}"
+                self.log_message(f"✅ VPC分组生成记录: VPC={vpc_name}, 本端={len(group['ips'])}个IP")
                 records.append(new_record)
+
+            return records
             
             return records
             

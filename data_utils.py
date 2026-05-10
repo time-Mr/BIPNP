@@ -201,6 +201,13 @@ def _find_best_network_with_coverage(start_int: int, end_int: int, ip_set: set,
                 if network_size > range_size * 3:
                     continue
 
+                # 如果原始IP中同时包含子网的网络地址和广播地址，
+                # 说明这些地址应该作为可用主机，当前子网太小，尝试更大子网
+                net_addr_int = int(network.network_address)
+                bcast_addr_int = int(network.broadcast_address)
+                if (net_addr_int in ip_set) and (bcast_addr_int in ip_set):
+                    continue
+
                 network_start = int(network.network_address)
                 network_end = int(network.broadcast_address)
                 hit_count = sum(1 for ip_int in ip_set
