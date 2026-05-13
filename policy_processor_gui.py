@@ -528,10 +528,35 @@ class PolicyProcessor:
                 for (highlighted_row, highlighted_col) in highlighted:
                     if highlighted_row == row:
                         # 检查这个标黄的列是否是IP地址相关列
+                        matched = False
                         for field_name, col_idx in col_indices.items():
-                            # col_indices是1-based，highlighted_col是1-based，直接比较
-                            if col_idx == highlighted_col and field_name in ['src_addr', 'dst_addr']:
+                            if col_idx == highlighted_col and field_name in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                                 highlighted_ip_cols.append(field_name)
+                                matched = True
+                                break
+                        # 如果标黄列不在映射中但包含IP数据，自动检测并添加
+                        if not matched:
+                            cell_val = sheet.cell(row=row, column=highlighted_col).value
+                            if cell_val and isinstance(cell_val, str):
+                                import ipaddress
+                                cleaned = str(cell_val).strip().replace('\n', ',').split(',')[0].strip()
+                                try:
+                                    ipaddress.IPv4Address(cleaned.split('/')[0])
+                                    self.log_message(f"🔍 行{row}标黄列{highlighted_col}含IP数据但未映射，自动识别")
+                                    # 判断是src侧还是dst侧
+                                    if 'src_addr' in col_indices and highlighted_col > col_indices['src_addr']:
+                                        field_name = 'src_nat'
+                                        col_indices['src_nat'] = highlighted_col
+                                    elif 'dst_addr' in col_indices and highlighted_col > col_indices['dst_addr']:
+                                        field_name = 'dst_nat'
+                                        col_indices['dst_nat'] = highlighted_col
+                                    else:
+                                        field_name = 'src_addr'
+                                        col_indices['src_addr'] = highlighted_col
+                                    highlighted_ip_cols.append(field_name)
+                                    self.log_message(f"✅ 自动添加字段映射: {field_name}=列{highlighted_col}")
+                                except:
+                                    pass
                 
                 self.log_message(f"🔍 行{row}标黄的IP列: {highlighted_ip_cols}")
                 
@@ -615,6 +640,17 @@ class PolicyProcessor:
                             self.log_message(f"✅ 手动读取 dst_nat: {base_record['dst_nat']}")
                     
                     self.log_message(f"🔍 base_record: {base_record}")
+                    
+                    # 清洗地址/端口字段中的中文文本
+                    import re
+                    for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat', 'src_port', 'dst_port']:
+                        val = base_record.get(field, '')
+                        if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）', str(val)):
+                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP', '', str(val))
+                            cleaned = cleaned.strip(',;，；、\n ')
+                            if cleaned:
+                                self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
+                                base_record[field] = cleaned
                     
                     # 为双向标黄的情况生成两条记录，每端标黄生成一条记录
                     if 'src_addr' in highlighted_ip_cols and 'dst_addr' in highlighted_ip_cols:
@@ -964,6 +1000,17 @@ class PolicyProcessor:
                 record['dst_addr'] = expanded_dst
                 self.log_message(f"✅ 展开目的地址IP范围: {dst_addr} -> {expanded_dst}")
             
+            # 清洗地址/端口字段中的中文文本和非IP内容
+            import re
+            for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat', 'src_port', 'dst_port']:
+                val = record.get(field, '')
+                if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）', str(val)):
+                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP', '', str(val))
+                    cleaned = cleaned.strip(',;，；、\n ')
+                    if cleaned:
+                        self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
+                        record[field] = cleaned
+            
             # 检查端口中是否包含ICMP，需要生成额外记录
             dst_port = record.get('dst_port', '')
             if dst_port and ('ICMP' in dst_port.upper() or 'ICPM' in dst_port.upper()):  # 处理拼写错误
@@ -1085,6 +1132,9 @@ class PolicyProcessor:
             
             # 添加行号信息
             record['row_number'] = row
+            # 设置标黄端，供后续VPC拆分使用
+            if primary_ip_field:
+                record['highlighted_side'] = primary_ip_field
             
             # 根据IP地址查找业务系统
             biz_system, vpc_name = self.find_business_system(record, primary_ip_field=primary_ip_field)
@@ -1334,8 +1384,13 @@ class PolicyProcessor:
                 # 根据标黄情况确定本端和对端
                 src_addr_col = self.current_col_indices.get('src_addr', 0)
                 dst_addr_col = self.current_col_indices.get('dst_addr', 0)
+                src_nat_col = self.current_col_indices.get('src_nat', 0)
+                dst_nat_col = self.current_col_indices.get('dst_nat', 0)
                 
-                if src_addr_col in highlighted_cols and dst_addr_col not in highlighted_cols:
+                src_highlighted = src_addr_col in highlighted_cols or src_nat_col in highlighted_cols
+                dst_highlighted = dst_addr_col in highlighted_cols or dst_nat_col in highlighted_cols
+                
+                if src_highlighted and not dst_highlighted:
                     # 源地址标黄，源地址是本端，目的地址是对端
                     self.log_message(f"✅ 承载网模式：源地址标黄，源地址是本端，目的地址是对端")
                     
@@ -1347,7 +1402,7 @@ class PolicyProcessor:
                     else:
                         self.log_message(f"⚠️ 承载网模式：目的地址无承载网地址，保持原目的地址")
                         
-                elif dst_addr_col in highlighted_cols and src_addr_col not in highlighted_cols:
+                elif dst_highlighted and not src_highlighted:
                     # 目的地址标黄，目的地址是本端，源地址是对端
                     self.log_message(f"✅ 承载网模式：目的地址标黄，目的地址是本端，源地址是对端")
                     
@@ -1359,7 +1414,7 @@ class PolicyProcessor:
                     else:
                         self.log_message(f"⚠️ 承载网模式：源地址无承载网地址，保持原源地址")
                         
-                elif src_addr_col in highlighted_cols and dst_addr_col in highlighted_cols:
+                elif src_highlighted and dst_highlighted:
                     # Two ends highlighted, need to generate two records
                     self.log_message(f"Carrier network mode: Both ends highlighted, need to generate two records")
                     
@@ -1371,32 +1426,16 @@ class PolicyProcessor:
                     # indicating which end is the highlighted (local) end for this specific record
                     highlighted_side = record.get('highlighted_side', '')
                     
-                    if highlighted_side == 'src_addr':
-                        # Source address is highlighted (local end), keep business address
-                        # Destination address is remote end, replace with carrier network address
-                        self.log_message(f"Carrier network mode: Source is highlighted (local), keep business address; replace destination with carrier network")
-                        
-                        # Keep source address (local end) as business address - no change needed
-                        # Replace destination address (remote end) with carrier network address
+                    if highlighted_side in ('src_addr', 'src_nat'):
+                        ...
                         if dst_nat:
                             record['dst_addr'] = dst_nat
-                            self.log_message(f"Carrier network mode: Replace destination address with carrier network {dst_nat}")
-                        else:
-                            self.log_message(f"Carrier network mode: No destination carrier network address available, keep business address")
-                            
-                    elif highlighted_side == 'dst_addr':
-                        # Destination address is highlighted (local end), keep business address
-                        # Source address is remote end, replace with carrier network address
-                        self.log_message(f"Carrier network mode: Destination is highlighted (local), keep business address; replace source with carrier network")
-                        
-                        # Keep destination address (local end) as business address - no change needed
-                        # Replace source address (remote end) with carrier network address
+                            ...
+                    elif highlighted_side in ('dst_addr', 'dst_nat'):
+                        ...
                         if src_nat:
                             original_src = record['src_addr']
                             record['src_addr'] = src_nat
-                            self.log_message(f"Carrier network mode: Replace source address {original_src} with carrier network {src_nat}")
-                        else:
-                            self.log_message(f"Carrier network mode: No source carrier network address available, keep business address")
                     else:
                         # No highlighted_side information, this shouldn't happen in dual-highlight processing
                         self.log_message(f"Carrier network mode: No highlighted_side info, keeping both business addresses as fallback")
@@ -2026,17 +2065,17 @@ class PolicyProcessor:
             # 获取IP地址（与find_business_system相同的逻辑）
             dst_addr = record.get('dst_addr', '')
             src_addr = record.get('src_addr', '')
+            src_nat = record.get('src_nat', '')
+            dst_nat = record.get('dst_nat', '')
             
             # 如果指定了主要IP字段，优先使用该字段
-            if primary_ip_field == 'src_addr':
-                ip_addresses = [src_addr, dst_addr]
-            elif primary_ip_field == 'dst_addr':
-                ip_addresses = [dst_addr, src_addr]
+            if primary_ip_field in ('src_addr', 'src_nat'):
+                ip_addresses = [src_addr, src_nat, dst_addr, dst_nat]
+            elif primary_ip_field in ('dst_addr', 'dst_nat'):
+                ip_addresses = [dst_addr, dst_nat, src_addr, src_nat]
             else:
-                # 默认优先使用目的地址
-                ip_addresses = [dst_addr, src_addr]
-            
-            # 检查哪个IP地址能匹配到防火墙名称
+                ip_addresses = [dst_addr, dst_nat, src_addr, src_nat]
+
             for ip_addr in ip_addresses:
                 if not ip_addr:
                     continue
@@ -2333,15 +2372,16 @@ class PolicyProcessor:
             # 使用智能处理器的匹配逻辑
             dst_addr = record.get('dst_addr', '')
             src_addr = record.get('src_addr', '')
+            src_nat = record.get('src_nat', '')
+            dst_nat = record.get('dst_nat', '')
             
             # 如果指定了主要IP字段，优先使用该字段
-            if primary_ip_field == 'src_addr':
-                ip_addresses = [src_addr, dst_addr]
-            elif primary_ip_field == 'dst_addr':
-                ip_addresses = [dst_addr, src_addr]
+            if primary_ip_field in ('src_addr', 'src_nat'):
+                ip_addresses = [src_nat, src_addr, dst_nat, dst_addr]
+            elif primary_ip_field in ('dst_addr', 'dst_nat'):
+                ip_addresses = [dst_nat, dst_addr, src_nat, src_addr]
             else:
-                # 默认优先使用目的地址
-                ip_addresses = [dst_addr, src_addr]
+                ip_addresses = [dst_nat, dst_addr, src_nat, src_addr]
             
             # 使用智能处理器进行匹配
             for ip_addr in ip_addresses:
@@ -2452,15 +2492,16 @@ class PolicyProcessorGUI:
             # 使用智能处理器的匹配逻辑
             dst_addr = record.get('dst_addr', '')
             src_addr = record.get('src_addr', '')
+            src_nat = record.get('src_nat', '')
+            dst_nat = record.get('dst_nat', '')
             
             # 如果指定了主要IP字段，优先使用该字段
-            if primary_ip_field == 'src_addr':
-                ip_addresses = [src_addr, dst_addr]
-            elif primary_ip_field == 'dst_addr':
-                ip_addresses = [dst_addr, src_addr]
+            if primary_ip_field in ('src_addr', 'src_nat'):
+                ip_addresses = [src_nat, src_addr, dst_nat, dst_addr]
+            elif primary_ip_field in ('dst_addr', 'dst_nat'):
+                ip_addresses = [dst_nat, dst_addr, src_nat, src_addr]
             else:
-                # 默认优先使用目的地址
-                ip_addresses = [dst_addr, src_addr]
+                ip_addresses = [dst_nat, dst_addr, src_nat, src_addr]
             
             # 使用智能处理器进行匹配
             for ip_addr in ip_addresses:

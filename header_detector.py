@@ -23,6 +23,7 @@ class HeaderDetector:
                     '网络类型': 'network_type', '网络类型(内网/承载网)': 'network_type',
                     '源端口': 'src_port', '目的端口': 'dst_port', '协议': 'protocol',
                     '备注': 'remark', '描述': 'remark', '说明': 'remark',
+                    '策略用途': 'remark', '用途': 'remark', '备注信息': 'remark',
                     'vpc名称': 'vpc_name', 'VPC名称': 'vpc_name',
                     '动作': 'action', 'IP版本': 'ip_version',
                 },
@@ -36,11 +37,15 @@ class HeaderDetector:
                 ],
                 'src_nat': [
                     '源地址对应的映射IP', '源地址对应的映射IP（承载网）', '源地址承载网',
-                    '源映射地址', '源NAT地址', 'source nat'
+                    '源映射地址', '源NAT地址', 'source nat', '本端NAT',
+                    '源承载网IP', '源承载网', '承载网IP(源)', '源映射IP',
+                    'src_nat', 'src nat', '源NAT', '源nat',
                 ],
                 'dst_nat': [
                     '目的地址对应的映射IP', '目的地址对应的映射IP（承载网）', '目的地址承载网',
-                    '目的映射地址', '目的NAT地址', 'destination nat'
+                    '目的映射地址', '目的NAT地址', 'destination nat', '对端NAT',
+                    '目的承载网IP', '目的承载网', '承载网IP(目的)', '目的映射IP',
+                    'dst_nat', 'dst nat', '目的NAT', '目的nat',
                 ],
             },
             'min_header_matches': 2,
