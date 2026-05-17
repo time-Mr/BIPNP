@@ -641,13 +641,13 @@ class PolicyProcessor:
                     
                     self.log_message(f"🔍 base_record: {base_record}")
                     
-                    # 清洗地址/端口字段中的中文文本
+                    # 清洗地址/nat字段中的中文文本（端口字段不参与）
                     import re
-                    for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat', 'src_port', 'dst_port']:
+                    for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                         val = base_record.get(field, '')
-                        if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）', str(val)):
-                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP', '', str(val))
-                            cleaned = cleaned.strip(',;，；、\n ')
+                        if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]', str(val)):
+                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', str(val))
+                            cleaned = cleaned.replace(';', ',').replace('、', ',').strip(',;，；、\n ')
                             if cleaned:
                                 self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
                                 base_record[field] = cleaned
@@ -1000,13 +1000,13 @@ class PolicyProcessor:
                 record['dst_addr'] = expanded_dst
                 self.log_message(f"✅ 展开目的地址IP范围: {dst_addr} -> {expanded_dst}")
             
-            # 清洗地址/端口字段中的中文文本和非IP内容
+            # 清洗地址/nat字段中的中文文本和非IP内容（端口字段不参与清洗）
             import re
-            for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat', 'src_port', 'dst_port']:
+            for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                 val = record.get(field, '')
-                if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）', str(val)):
-                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP', '', str(val))
-                    cleaned = cleaned.strip(',;，；、\n ')
+                if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]', str(val)):
+                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', str(val))
+                    cleaned = cleaned.replace(';', ',').replace('、', ',').strip(',;，；、\n ')
                     if cleaned:
                         self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
                         record[field] = cleaned
@@ -3100,29 +3100,34 @@ class PolicyProcessorGUI:
                 self.log_message(f"🔍 处理记录组: src={src_addr}, dst={dst_addr}, 标黄端: {highlighted_sides}")
                 
                 # 根据标黄情况决定本端并生成记录
-                if len(highlighted_sides) == 2 and 'src_addr' in highlighted_sides and 'dst_addr' in highlighted_sides:
+                # 收集组内不同协议/端口的记录变体
+                distinct_variants = {}
+                for rec in record_group:
+                    variant_key = (rec.get('protocol', ''), rec.get('dst_port', ''), rec.get('src_port', ''))
+                    if variant_key not in distinct_variants:
+                        distinct_variants[variant_key] = rec
+                
+                if len(highlighted_sides) >= 2 and 'src_addr' in highlighted_sides and 'dst_addr' in highlighted_sides:
                     # 双向标黄：分别以源地址和目的地址作为本端
-                    self.log_message(f"🔄 双向标黄，分别处理源地址和目的地址")
+                    self.log_message(f"🔄 双向标黄，分别处理源地址和目的地址 (变体数:{len(distinct_variants)})")
                     
-                    # 1. 以源地址为本端
-                    src_records = self.process_local_end_records(record_group[0], 'src_addr', src_addr, dst_addr)
-                    final_records.extend(src_records)
-                    
-                    # 2. 以目的地址为本端
-                    dst_records = self.process_local_end_records(record_group[0], 'dst_addr', dst_addr, src_addr)
-                    final_records.extend(dst_records)
-                    
+                    for variant_rec in distinct_variants.values():
+                        src_records = self.process_local_end_records(variant_rec, 'src_addr', src_addr, dst_addr)
+                        final_records.extend(src_records)
+                        dst_records = self.process_local_end_records(variant_rec, 'dst_addr', dst_addr, src_addr)
+                        final_records.extend(dst_records)
+                        
                 elif 'src_addr' in highlighted_sides:
-                    # 源地址标黄：以源地址为本端
-                    self.log_message(f"🔄 源地址标黄，以源地址为本端")
-                    src_records = self.process_local_end_records(record_group[0], 'src_addr', src_addr, dst_addr)
-                    final_records.extend(src_records)
-                    
+                    self.log_message(f"🔄 源地址标黄，以源地址为本端 (变体数:{len(distinct_variants)})")
+                    for variant_rec in distinct_variants.values():
+                        src_records = self.process_local_end_records(variant_rec, 'src_addr', src_addr, dst_addr)
+                        final_records.extend(src_records)
+                        
                 elif 'dst_addr' in highlighted_sides:
-                    # 目的地址标黄：以目的地址为本端
-                    self.log_message(f"🔄 目的地址标黄，以目的地址为本端")
-                    dst_records = self.process_local_end_records(record_group[0], 'dst_addr', dst_addr, src_addr)
-                    final_records.extend(dst_records)
+                    self.log_message(f"🔄 目的地址标黄，以目的地址为本端 (变体数:{len(distinct_variants)})")
+                    for variant_rec in distinct_variants.values():
+                        dst_records = self.process_local_end_records(variant_rec, 'dst_addr', dst_addr, src_addr)
+                        final_records.extend(dst_records)
                     
                 else:
                     # 无标黄：保持组内所有记录（含ICMP拆分产生的额外记录）
@@ -3487,9 +3492,10 @@ class PolicyProcessorGUI:
             if not ip_addr_or_ranges:
                 return []
             
-            # 按逗号分割
+            # 标准化分隔符：顿号、分号、换行统一为逗号
+            normalized = ip_addr_or_ranges.replace('、', ',').replace(';', ',').replace('\n', ',')
             ranges = []
-            for part in ip_addr_or_ranges.split(','):
+            for part in normalized.split(','):
                 part = part.strip()
                 if part:
                     ranges.append(part)
@@ -3530,8 +3536,26 @@ class PolicyProcessorGUI:
                 
                 # Process IP addresses - standardize and merge before writing
                 processed_record = record.copy()
-                processed_record['src_addr'] = self.processor.normalize_and_merge_ips(record.get('src_addr', ''))
-                processed_record['dst_addr'] = self.processor.normalize_and_merge_ips(record.get('dst_addr', ''))
+                max_ip_entries = 32
+
+                def merge_ip_field(ip_str: str, field_name: str) -> str:
+                    merged = self.processor.normalize_and_merge_ips(ip_str)
+                    if merged:
+                        count = len([x for x in merged.split(',') if x.strip()])
+                        if count > max_ip_entries:
+                            threshold = 0.75
+                            while count > max_ip_entries and threshold >= 0.2:
+                                threshold -= 0.1
+                                from data_utils import merge_ips_to_networks
+                                ips = [x.strip() for x in merged.split(',') if x.strip()]
+                                result = merge_ips_to_networks(ips, coverage_threshold=threshold)
+                                merged = ','.join(result)
+                                count = len([x for x in merged.split(',') if x.strip()])
+                            self.log_message(f"⚡ {field_name} IP超{max_ip_entries}条，强制合并后{count}条 (阈值={threshold:.1f})")
+                    return merged
+
+                processed_record['src_addr'] = merge_ip_field(record.get('src_addr', ''), 'src_addr')
+                processed_record['dst_addr'] = merge_ip_field(record.get('dst_addr', ''), 'dst_addr')
                 processed_record['src_nat'] = self.processor.normalize_and_merge_ips(record.get('src_nat', ''))
                 processed_record['dst_nat'] = self.processor.normalize_and_merge_ips(record.get('dst_nat', ''))
                 
