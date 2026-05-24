@@ -646,8 +646,9 @@ class PolicyProcessor:
                     for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                         val = base_record.get(field, '')
                         if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]', str(val)):
-                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', str(val))
-                            cleaned = cleaned.replace(';', ',').replace('、', ',').strip(',;，；、\n ')
+                            cleaned = str(val).replace('\n', ',').replace('\r', '').replace(';', ',').replace('、', ',').replace('，', ',')
+                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', cleaned)
+                            cleaned = cleaned.strip(',;，；、\n ')
                             if cleaned:
                                 self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
                                 base_record[field] = cleaned
@@ -867,28 +868,40 @@ class PolicyProcessor:
         # 检查源端口字段是否包含"从"和"到"
         if 'src_port' in col_indices:
             src_port_col = col_indices['src_port']
-            # 检查这个字段左右是否有"从"和"到"字段
             for check_col in range(max(1, src_port_col - 2), min(src_port_col + 3, sheet.max_column + 1)):
                 header_value = sheet.cell(row=1, column=check_col).value
+                header_value2 = sheet.cell(row=2, column=check_col).value
                 if header_value:
                     header_str = str(header_value).strip()
                     if header_str == "从":
-                        src_port_from_col = src_port_col
+                        src_port_from_col = check_col
                     elif header_str == "到":
-                        src_port_to_col = src_port_col
+                        src_port_to_col = check_col
+                if header_value2:
+                    header_str2 = str(header_value2).strip()
+                    if header_str2 == "从":
+                        src_port_from_col = check_col
+                    elif header_str2 == "到":
+                        src_port_to_col = check_col
         
         # 检查目的端口字段是否包含"从"和"到"
         if 'dst_port' in col_indices:
             dst_port_col = col_indices['dst_port']
-            # 检查这个字段左右是否有"从"和"到"字段
             for check_col in range(max(1, dst_port_col - 2), min(dst_port_col + 3, sheet.max_column + 1)):
                 header_value = sheet.cell(row=1, column=check_col).value
+                header_value2 = sheet.cell(row=2, column=check_col).value
                 if header_value:
                     header_str = str(header_value).strip()
                     if header_str == "从":
-                        dst_port_from_col = dst_port_col
+                        dst_port_from_col = check_col
                     elif header_str == "到":
-                        dst_port_to_col = dst_port_col
+                        dst_port_to_col = check_col
+                if header_value2:
+                    header_str2 = str(header_value2).strip()
+                    if header_str2 == "从":
+                        dst_port_from_col = check_col
+                    elif header_str2 == "到":
+                        dst_port_to_col = check_col
         
         self.log_message(f"🔍 端口列检测结果: src_from={src_port_from_col}, src_to={src_port_to_col}, dst_from={dst_port_from_col}, dst_to={dst_port_to_col}")
         
@@ -897,16 +910,19 @@ class PolicyProcessor:
             src_from = sheet.cell(row=row, column=src_port_from_col).value
             src_to = sheet.cell(row=row, column=src_port_to_col).value
             if src_from and src_to:
-                if str(src_from) == str(src_to):
-                    record['src_port'] = str(src_from)
+                s_from = str(src_from).strip().lower()
+                s_to = str(src_to).strip().lower()
+                if s_from == s_to:
+                    record['src_port'] = '1:65535' if s_from in ('any', '不限') else str(src_from)
                 else:
                     record['src_port'] = f"{src_from}:{src_to}"
                 self.log_message(f"✅ 合并源端口: {src_from} -> {src_to} = {record['src_port']}")
         elif 'src_port' in record:
-            # 如果没有找到从/到列，但有源端口字段，检查是否需要设置默认值
-            src_port_val = record['src_port']
-            if src_port_val and str(src_port_val) == '1':
-                # 源端口为1时，设置为默认范围1:65535
+            src_port_val = str(record['src_port']).strip().lower()
+            if src_port_val in ('any', '不限'):
+                record['src_port'] = '1:65535'
+                self.log_message(f"✅ 源端口'any'替换为默认范围: 1:65535")
+            elif src_port_val == '1':
                 record['src_port'] = '1:65535'
                 self.log_message(f"✅ 源端口设置为默认范围: 1:65535")
         
@@ -914,15 +930,19 @@ class PolicyProcessor:
             dst_from = sheet.cell(row=row, column=dst_port_from_col).value
             dst_to = sheet.cell(row=row, column=dst_port_to_col).value
             if dst_from and dst_to:
-                if str(dst_from) == str(dst_to):
-                    record['dst_port'] = str(dst_from)
+                d_from = str(dst_from).strip().lower()
+                d_to = str(dst_to).strip().lower()
+                if d_from == d_to:
+                    record['dst_port'] = '1:65535' if d_from in ('any', '不限') else str(dst_from)
                 else:
                     record['dst_port'] = f"{dst_from}:{dst_to}"
                 self.log_message(f"✅ 合并目的端口: {dst_from} -> {dst_to} = {record['dst_port']}")
         elif 'dst_port' in record:
-            # 如果没有找到从/到列，但目的端口字段存在，保持原值
-            dst_port_val = record['dst_port']
-            if dst_port_val and str(dst_port_val) == '1':
+            dst_port_val = str(record['dst_port']).strip().lower()
+            if dst_port_val in ('any', '不限'):
+                record['dst_port'] = '1:65535'
+                self.log_message(f"✅ 目的端口'any'替换为默认范围: 1:65535")
+            elif dst_port_val == '1':
                 # 检查相邻列是否有到值
                 dst_port_col = col_indices.get('dst_port', 0)
                 if dst_port_col > 0:
@@ -1005,8 +1025,10 @@ class PolicyProcessor:
             for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                 val = record.get(field, '')
                 if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]', str(val)):
-                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', str(val))
-                    cleaned = cleaned.replace(';', ',').replace('、', ',').strip(',;，；、\n ')
+                    # 先处理换行和分隔符，再清洗中文
+                    cleaned = str(val).replace('\n', ',').replace('\r', '').replace(';', ',').replace('、', ',').replace('，', ',')
+                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', cleaned)
+                    cleaned = cleaned.strip(',;，；、\n ')
                     if cleaned:
                         self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
                         record[field] = cleaned
@@ -1082,24 +1104,32 @@ class PolicyProcessor:
                 # 检查第2行的"从"和"到"
                 if header_row2:
                     header_str = str(header_row2).strip()
+                    src_port_col = self.current_col_indices.get('src_port', 0)
+                    dst_port_col = self.current_col_indices.get('dst_port', 0)
                     if header_str == "从":
-                        # 检查这一列是在源端口区域还是目的端口区域
-                        # 通过第1行的表头来判断
                         if header_row1:
                             header1_str = str(header_row1).strip()
                             if "源端口" in header1_str:
                                 src_port_from_col = col
                             elif "目的端口" in header1_str:
                                 dst_port_from_col = col
+                        # 回退：按列位置判断
+                        if col == src_port_col:
+                            src_port_from_col = col
+                        elif col == dst_port_col:
+                            dst_port_from_col = col
                     elif header_str == "到":
-                        # 检查这一列是在源端口区域还是目的端口区域
-                        # 通过第1行的表头来判断
                         if header_row1:
                             header1_str = str(header_row1).strip()
                             if "源端口" in header1_str:
                                 src_port_to_col = col
                             elif "目的端口" in header1_str:
                                 dst_port_to_col = col
+                        # 回退：按列位置判断
+                        if col == src_port_col + 1:
+                            src_port_to_col = col
+                        elif col == dst_port_col + 1:
+                            dst_port_to_col = col
             
             self.log_message(f"🔍 端口列检测结果: src_from={src_port_from_col}, src_to={src_port_to_col}, dst_from={dst_port_from_col}, dst_to={dst_port_to_col}")
             
@@ -1109,8 +1139,10 @@ class PolicyProcessor:
                     src_from = sheet.cell(row=row, column=src_port_from_col).value
                     src_to = sheet.cell(row=row, column=src_port_to_col).value
                     if src_from and src_to:
-                        if str(src_from) == str(src_to):
-                            record['src_port'] = str(src_from)
+                        s_from = str(src_from).strip().lower()
+                        s_to = str(src_to).strip().lower()
+                        if s_from == s_to:
+                            record['src_port'] = '1:65535' if s_from in ('any', '不限') else str(src_from)
                         else:
                             record['src_port'] = f"{src_from}:{src_to}"
                         self.log_message(f"✅ 合并源端口: {src_from} -> {src_to} = {record['src_port']}")
@@ -1122,8 +1154,10 @@ class PolicyProcessor:
                     dst_from = sheet.cell(row=row, column=dst_port_from_col).value
                     dst_to = sheet.cell(row=row, column=dst_port_to_col).value
                     if dst_from and dst_to:
-                        if str(dst_from) == str(dst_to):
-                            record['dst_port'] = str(dst_from)
+                        d_from = str(dst_from).strip().lower()
+                        d_to = str(dst_to).strip().lower()
+                        if d_from == d_to:
+                            record['dst_port'] = '1:65535' if d_from in ('any', '不限') else str(dst_from)
                         else:
                             record['dst_port'] = f"{dst_from}:{dst_to}"
                         self.log_message(f"✅ 合并目的端口: {dst_from} -> {dst_to} = {record['dst_port']}")
@@ -2245,7 +2279,7 @@ class PolicyProcessor:
             candidates = []
 
             # 标准化分隔符
-            ip_addr_or_range = ip_addr_or_range.replace(';', ',')
+            ip_addr_or_range = ip_addr_or_range.replace(';', ',').replace('，', ',').replace('、', ',')
             
             # 如果是逗号分隔的多个IP范围，分别处理每个范围
             if ',' in ip_addr_or_range:
@@ -3492,8 +3526,8 @@ class PolicyProcessorGUI:
             if not ip_addr_or_ranges:
                 return []
             
-            # 标准化分隔符：顿号、分号、换行统一为逗号
-            normalized = ip_addr_or_ranges.replace('、', ',').replace(';', ',').replace('\n', ',')
+            # 标准化分隔符：全角逗号、顿号、分号、换行统一为逗号
+            normalized = ip_addr_or_ranges.replace('，', ',').replace('、', ',').replace(';', ',').replace('\n', ',')
             ranges = []
             for part in normalized.split(','):
                 part = part.strip()
