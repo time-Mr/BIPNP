@@ -913,9 +913,10 @@ class PolicyProcessor:
                 s_from = str(src_from).strip().lower()
                 s_to = str(src_to).strip().lower()
                 if s_from == s_to:
-                    record['src_port'] = '1:65535' if s_from in ('any', '不限') else str(src_from)
+                    port_val = '1:65535' if s_from in ('any', '不限') else str(src_from)
                 else:
-                    record['src_port'] = f"{src_from}:{src_to}"
+                    port_val = f"{src_from}:{src_to}"
+                record['src_port'] = self.parse_port_range(port_val) if not any(c in port_val for c in ('any', '不限', ':')) else port_val
                 self.log_message(f"✅ 合并源端口: {src_from} -> {src_to} = {record['src_port']}")
         elif 'src_port' in record:
             src_port_val = str(record['src_port']).strip().lower()
@@ -925,6 +926,8 @@ class PolicyProcessor:
             elif src_port_val == '1':
                 record['src_port'] = '1:65535'
                 self.log_message(f"✅ 源端口设置为默认范围: 1:65535")
+            else:
+                record['src_port'] = self.parse_port_range(record['src_port'])
         
         if dst_port_from_col and dst_port_to_col:
             dst_from = sheet.cell(row=row, column=dst_port_from_col).value
@@ -933,9 +936,10 @@ class PolicyProcessor:
                 d_from = str(dst_from).strip().lower()
                 d_to = str(dst_to).strip().lower()
                 if d_from == d_to:
-                    record['dst_port'] = '1:65535' if d_from in ('any', '不限') else str(dst_from)
+                    port_val = '1:65535' if d_from in ('any', '不限') else str(dst_from)
                 else:
-                    record['dst_port'] = f"{dst_from}:{dst_to}"
+                    port_val = f"{dst_from}:{dst_to}"
+                record['dst_port'] = self.parse_port_range(port_val) if not any(c in port_val for c in ('any', '不限', ':')) else port_val
                 self.log_message(f"✅ 合并目的端口: {dst_from} -> {dst_to} = {record['dst_port']}")
         elif 'dst_port' in record:
             dst_port_val = str(record['dst_port']).strip().lower()
@@ -950,6 +954,8 @@ class PolicyProcessor:
                     if next_col_val and str(next_col_val) != '1':
                         record['dst_port'] = f"1:{next_col_val}"
                         self.log_message(f"✅ 目的端口修正为范围: 1 -> {next_col_val} = {record['dst_port']}")
+            else:
+                record['dst_port'] = self.parse_port_range(record['dst_port'])
     
     def process_merged_cells(self, sheet):
         """处理合并单元格"""
@@ -1142,9 +1148,10 @@ class PolicyProcessor:
                         s_from = str(src_from).strip().lower()
                         s_to = str(src_to).strip().lower()
                         if s_from == s_to:
-                            record['src_port'] = '1:65535' if s_from in ('any', '不限') else str(src_from)
+                            port_val = '1:65535' if s_from in ('any', '不限') else str(src_from)
                         else:
-                            record['src_port'] = f"{src_from}:{src_to}"
+                            port_val = f"{src_from}:{src_to}"
+                        record['src_port'] = self.parse_port_range(port_val) if not any(c in port_val for c in ('any', '不限', ':')) else port_val
                         self.log_message(f"✅ 合并源端口: {src_from} -> {src_to} = {record['src_port']}")
                 except Exception as e:
                     self.log_message(f"⚠️ 合并源端口时出错: {e}")
@@ -1157,9 +1164,10 @@ class PolicyProcessor:
                         d_from = str(dst_from).strip().lower()
                         d_to = str(dst_to).strip().lower()
                         if d_from == d_to:
-                            record['dst_port'] = '1:65535' if d_from in ('any', '不限') else str(dst_from)
+                            port_val = '1:65535' if d_from in ('any', '不限') else str(dst_from)
                         else:
-                            record['dst_port'] = f"{dst_from}:{dst_to}"
+                            port_val = f"{dst_from}:{dst_to}"
+                        record['dst_port'] = self.parse_port_range(port_val) if not any(c in port_val for c in ('any', '不限', ':')) else port_val
                         self.log_message(f"✅ 合并目的端口: {dst_from} -> {dst_to} = {record['dst_port']}")
                 except Exception as e:
                     self.log_message(f"⚠️ 合并目的端口时出错: {e}")
@@ -3256,6 +3264,15 @@ class PolicyProcessorGUI:
                 merged_local_ips = ','.join(group['ips'])
                 new_record['business_system'] = group['business_system']
                 new_record['vpc_name'] = vpc_name
+
+                # 重新匹配防火墙名称（VPC已变更，防火墙可能不同）
+                if '思特奇' in group['business_system']:
+                    fw = self.processor.smart_processor.get_firewall_name(merged_local_ips)
+                    if not fw:
+                        fw = self.processor.smart_processor.get_firewall_name(remote_addr)
+                    if fw:
+                        new_record['firewall_name'] = fw
+                        self.log_message(f"🔥 VPC分组更新防火墙: {fw}")
 
                 if local_end == 'src_addr':
                     new_record['src_addr'] = merged_local_ips

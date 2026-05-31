@@ -75,11 +75,14 @@ def parse_port_range(port_text: str) -> str:
 
     port_text = port_text.strip()
 
-    # 处理逗号/顿号/分号分隔的端口列表（如 22,3306,1521 或 22，3306，1521）
-    if ',' in port_text or '，' in port_text or ';' in port_text:
-        parts = re.split(r'[,，;、\n]+', port_text)
-        valid_ports = [p.strip() for p in parts if p.strip()]
-        return ','.join(valid_ports)
+    # 处理逗号/顿号/分号分隔的端口列表（如 22,3306,1521）
+    # 用正则提取所有数字段作为端口号，自动过滤非数字字符
+    if ',' in port_text or '，' in port_text or ';' in port_text or '.' in port_text:
+        parts = re.findall(r'\d+', port_text)
+        valid_ports = [p for p in parts if p.strip()]
+        if valid_ports and not all(p == '1' for p in valid_ports):
+            return ','.join(valid_ports)
+        return DEFAULT_VALUES['src_port']
 
     # 处理"1到65535"格式
     if '到' in port_text:
