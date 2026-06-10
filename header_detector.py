@@ -24,6 +24,7 @@ class HeaderDetector:
                     '源端口': 'src_port', '目的端口': 'dst_port', '协议': 'protocol',
                     '备注': 'remark', '描述': 'remark', '说明': 'remark',
                     '策略用途': 'remark', '用途': 'remark', '备注信息': 'remark',
+                    '策略描述': 'remark',
                     'vpc名称': 'vpc_name', 'VPC名称': 'vpc_name',
                     '动作': 'action', 'IP版本': 'ip_version',
                 },

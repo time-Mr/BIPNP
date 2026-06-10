@@ -75,14 +75,32 @@ def parse_port_range(port_text: str) -> str:
 
     port_text = port_text.strip()
 
-    # 处理逗号/顿号/分号分隔的端口列表（如 22,3306,1521）
-    # 用正则提取所有数字段作为端口号，自动过滤非数字字符
-    if ',' in port_text or '，' in port_text or ';' in port_text or '.' in port_text:
-        parts = re.findall(r'\d+', port_text)
-        valid_ports = [p for p in parts if p.strip()]
+    # 处理各种分隔符的端口列表（如 22,3306 或 12000-12050、29093-29095）
+    if ',' in port_text or '，' in port_text or ';' in port_text or '.' in port_text or '、' in port_text:
+        # 按分隔符拆分，保留 - 范围信息
+        parts = re.split(r'[,，;、\n.]+', port_text)
+        valid_ports = []
+        for p in parts:
+            p = p.strip()
+            if not p:
+                continue
+            # 检测端口范围（如 12000-12050），转为冒号格式
+            range_match = re.match(r'^(\d+)\s*-\s*(\d+)$', p)
+            if range_match:
+                s, e = range_match.groups()
+                valid_ports.append(s if s == e else f"{s}:{e}")
+            elif re.match(r'^\d+$', p):
+                valid_ports.append(p)
         if valid_ports and not all(p == '1' for p in valid_ports):
             return ','.join(valid_ports)
         return DEFAULT_VALUES['src_port']
+
+    # 处理"12000-12050"范围格式（减号表示范围，统一转为冒号）
+    if '-' in port_text and port_text.count('-') == 1:
+        match = re.match(r'(\d+)\s*-\s*(\d+)', port_text)
+        if match:
+            start, end = match.groups()
+            return start if start == end else f"{start}:{end}"
 
     # 处理"1到65535"格式
     if '到' in port_text:

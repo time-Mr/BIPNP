@@ -645,9 +645,13 @@ class PolicyProcessor:
                     import re
                     for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                         val = base_record.get(field, '')
-                        if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]', str(val)):
+                        if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]|域[：: ]', str(val)):
                             cleaned = str(val).replace('\n', ',').replace('\r', '').replace(';', ',').replace('、', ',').replace('，', ',')
-                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', cleaned)
+                            cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]|[A-Z]域[：: ]*', '', cleaned)
+                            if re.search(r'[A-Za-z]', cleaned):
+                                ip_matches = re.findall(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d{1,2})?', cleaned)
+                                if ip_matches:
+                                    cleaned = ','.join(ip_matches)
                             cleaned = cleaned.strip(',;，；、\n ')
                             if cleaned:
                                 self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
@@ -1030,10 +1034,15 @@ class PolicyProcessor:
             import re
             for field in ['src_addr', 'dst_addr', 'src_nat', 'dst_nat']:
                 val = record.get(field, '')
-                if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]', str(val)):
+                if val and re.search(r'[\u4e00-\u9fff]|\(VIP\)|（VIP）|、|IP[：:]|域[：: ]', str(val)):
                     # 先处理换行和分隔符，再清洗中文
                     cleaned = str(val).replace('\n', ',').replace('\r', '').replace(';', ',').replace('、', ',').replace('，', ',')
-                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]', '', cleaned)
+                    cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]|[A-Z]域[：: ]*', '', cleaned)
+                    # 如果清洗后仍有字母前缀(如M10.115.xx)，提取纯IP/CIDR
+                    if re.search(r'[A-Za-z]', cleaned):
+                        ip_matches = re.findall(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d{1,2})?', cleaned)
+                        if ip_matches:
+                            cleaned = ','.join(ip_matches)
                     cleaned = cleaned.strip(',;，；、\n ')
                     if cleaned:
                         self.log_message(f"🧹 清洗 {field}: '{val}' -> '{cleaned}'")
@@ -1396,6 +1405,8 @@ class PolicyProcessor:
                             src_nat_value = self.current_sheet.cell(row=current_row, column=src_nat_col).value
                             if src_nat_value:
                                 src_nat = str(src_nat_value).strip()
+                                # 清洗中文前缀
+                                src_nat = self._clean_chinese_prefix(src_nat)
                                 record['src_nat'] = src_nat
                                 self.log_message(f"✅ 手动读取 src_nat: {src_nat}")
                         
@@ -1406,6 +1417,8 @@ class PolicyProcessor:
                             dst_nat_value = self.current_sheet.cell(row=current_row, column=dst_nat_col).value
                             if dst_nat_value:
                                 dst_nat = str(dst_nat_value).strip()
+                                # 清洗中文前缀
+                                dst_nat = self._clean_chinese_prefix(dst_nat)
                                 record['dst_nat'] = dst_nat
                                 self.log_message(f"✅ 手动读取 dst_nat: {dst_nat}")
                 
@@ -1831,6 +1844,19 @@ class PolicyProcessor:
         
         self.log_message(f"✅ 清理ICMP端口: {port_str} -> {cleaned}")
         return cleaned
+
+    def _clean_chinese_prefix(self, val: str) -> str:
+        """清洗字符串中的中文前缀，保留纯IP地址"""
+        import re
+        if not val or not re.search(r'[\u4e00-\u9fff]|域', str(val)):
+            return val
+        cleaned = str(val).replace('\n', ',').replace('\r', '').replace(';', ',').replace('、', ',').replace('，', ',')
+        cleaned = re.sub(r'[\u4e00-\u9fff（）()：:【】\s]+|\(VIP\)|（VIP）|VIP|IP[：:]|网段[：:]|[A-Z]域[：: ]*', '', cleaned)
+        if re.search(r'[A-Za-z]', cleaned):
+            ip_matches = re.findall(r'\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?:/\d{1,2})?', cleaned)
+            if ip_matches:
+                cleaned = ','.join(ip_matches)
+        return cleaned.strip(',;，；、\n ')
     
     def expand_ip_range(self, ip_str: str) -> str:
         """展开IP范围，如 10.112.72.50-112 -> 10.112.72.50,10.112.72.51,...,10.112.72.112"""
@@ -1871,7 +1897,6 @@ class PolicyProcessor:
         if "从" in port_str and "到" in port_str:
             try:
                 import re
-                # 提取数字
                 numbers = re.findall(r'\d+', port_str)
                 if len(numbers) >= 2:
                     start_port = int(numbers[0])
@@ -1882,18 +1907,24 @@ class PolicyProcessor:
         
         # 处理换行符、顿号、中文逗号等分隔符，统一转换为英文逗号
         import re
-        # 替换换行符、顿号、中文逗号为英文逗号
         port_str = re.sub(r'[\n、，]', ',', port_str)
         
-        # 处理逗号分隔的多个端口
+        # 处理逗号分隔的多个端口，同时将 - 范围转为 :
         if ',' in port_str:
-            ports = [p.strip() for p in port_str.split(',') if p.strip()]
-            return ','.join(ports)
+            parts = []
+            for p in port_str.split(','):
+                p = p.strip()
+                if not p:
+                    continue
+                if '-' in p and p.count('-') == 1:
+                    p = p.replace('-', ':')
+                parts.append(p)
+            return ','.join(parts)
         
         # 处理单个端口或简单范围
         if ':' in port_str:
             return port_str
-        elif '-' in port_str and port_str.count('-') == 1:
+        elif '-' in port_str:
             return port_str.replace('-', ':')
         else:
             return port_str
